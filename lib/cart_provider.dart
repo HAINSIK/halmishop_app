@@ -14,10 +14,68 @@ class CartItem {
   CartItem({required this.banchan, this.quantity = 1});
 }
 
+// 153-12-7-13-9-6-3-1단계:
+// 장바구니 상품 가격 변경 정보
+class CartPriceChange {
+  final int productId;
+  final String productName;
+  final int oldPrice;
+  final int newPrice;
+  final int quantity;
+
+  const CartPriceChange({
+    required this.productId,
+    required this.productName,
+    required this.oldPrice,
+    required this.newPrice,
+    required this.quantity,
+  });
+}
+
+// 153-12-7-13-9-6-3-1단계:
+// 장바구니 최신 상품 정보 갱신 결과
+class CartRefreshResult {
+  final bool success;
+  final String? errorMessage;
+
+  final List<CartItem> removedItems;
+  final List<CartItem> stoppedItems;
+  final List<CartPriceChange> priceChanges;
+
+  const CartRefreshResult({
+    required this.success,
+    this.errorMessage,
+    this.removedItems = const [],
+    this.stoppedItems = const [],
+    this.priceChanges = const [],
+  });
+
+  bool get hasRemovedItems => removedItems.isNotEmpty;
+
+  bool get hasStoppedItems => stoppedItems.isNotEmpty;
+
+  bool get hasPriceChanges => priceChanges.isNotEmpty;
+}
+
 class CartProvider with ChangeNotifier {
   final List<CartItem> _items = [];
   final OrderService _orderService = OrderService();
   final BanchanService _banchanService = BanchanService();
+
+  // 153-12-7-13-9-6-3-2단계:
+  // 장바구니 최신 상품 정보 갱신 상태
+  Future<CartRefreshResult>? _activeCartRefresh;
+
+  bool _isRefreshingCart = false;
+
+  String? _cartRefreshError;
+
+  // 로그인 계정 변경 시 이전 조회 결과 반영 방지
+  int _cartSessionVersion = 0;
+
+  bool get isRefreshingCart => _isRefreshingCart;
+
+  String? get cartRefreshError => _cartRefreshError;
 
   Future<void> _pendingCartSave = Future.value();
 
@@ -72,34 +130,45 @@ class CartProvider with ChangeNotifier {
     }
   }
 
-  Future<List<Map<String, int>>> _loadSavedCart() async {
-    final key = await _cartStorageKey();
-
-    if (key == null) return [];
-
-    final prefs = await SharedPreferences.getInstance();
-    final savedData = prefs.getString(key);
-
-    if (savedData == null || savedData.isEmpty) {
-      return [];
-    }
-
+  // 153-12-7-13-9-4-7-7-4-10-2-7단계:
+  // 정상 빈 장바구니와 저장 데이터 읽기 오류 구분
+  Future<List<Map<String, int>>?> _loadSavedCart(String key) async {
     try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedData = prefs.getString(key);
+
+      // 정상적으로 저장된 장바구니가 없는 경우
+      if (savedData == null || savedData.isEmpty) {
+        return [];
+      }
+
       final decoded = jsonDecode(savedData);
 
-      if (decoded is! List) return [];
+      // 저장 데이터 형식 오류
+      if (decoded is! List) {
+        debugPrint('장바구니 저장 데이터 형식 오류');
+        return null;
+      }
 
       final List<Map<String, int>> result = [];
 
       for (final item in decoded) {
-        if (item is! Map) continue;
+        if (item is! Map) {
+          debugPrint('장바구니 저장 품목 형식 오류');
+          return null;
+        }
 
         final productId = int.tryParse(item['productId'].toString());
 
         final quantity = int.tryParse(item['quantity'].toString());
 
-        if (productId == null || productId <= 0) continue;
-        if (quantity == null || quantity <= 0) continue;
+        if (productId == null ||
+            productId <= 0 ||
+            quantity == null ||
+            quantity <= 0) {
+          debugPrint('장바구니 저장 품목 데이터 오류');
+          return null;
+        }
 
         result.add({'productId': productId, 'quantity': quantity});
       }
@@ -107,7 +176,7 @@ class CartProvider with ChangeNotifier {
       return result;
     } catch (e) {
       debugPrint('장바구니 저장 데이터 읽기 오류: $e');
-      return [];
+      return null;
     }
   }
 
@@ -116,15 +185,48 @@ class CartProvider with ChangeNotifier {
 
     if (key == null) return false;
 
-    final savedItems = await _loadSavedCart();
+    final savedItems = await _loadSavedCart(key);
+
+    // 저장 데이터 읽기 실패 시 복원 보류
+    if (savedItems == null) {
+      debugPrint('장바구니 복원 보류: 저장 데이터 읽기 실패');
+      return false;
+    }
+
+    // 153-12-7-13-9-4-7-7-4-10-2-5단계:
+    // 장바구니 복원 중 로그인 계정 변경 확인
+    if (await _cartStorageKey() != key) {
+      debugPrint('장바구니 복원 취소: 로그인 계정 변경');
+      return false;
+    }
+
+    // 복원할 품목이 없으면 상품 목록 조회 생략
+    if (savedItems.isEmpty) {
+      _items.clear();
+
+      notifyListeners();
+
+      debugPrint('장바구니 복원 완료: 0개 품목 - 상품 조회 생략');
+
+      return true;
+    }
 
     // 서버에서 최신 상품 목록 가져오기
     final products = await _banchanService.fetchBanchanList();
 
-    // 상품 조회 실패 시 기존 장바구니를 변경하지 않음
-    if (products.isEmpty) {
-      debugPrint('장바구니 복원 보류: 상품 목록이 비어 있습니다.');
+    // 153-12-7-13-9-4-7-7-4-10-2-6단계:
+    // 정상 상품 0개와 상품 조회 실패 구분
+    final loadError = _banchanService.lastBanchanLoadError;
+
+    // 상품 조회 실패 시 기존 장바구니 저장 데이터 보호
+    if (loadError != null) {
+      debugPrint('장바구니 복원 보류: $loadError');
       return false;
+    }
+
+    // 정상 조회 결과 상품이 0개인 경우
+    if (products.isEmpty) {
+      debugPrint('장바구니 복원: 현재 고객 노출 상품 0개');
     }
 
     // 비동기 작업 중 로그인 계정이 바뀌었는지 확인
@@ -159,8 +261,17 @@ class CartProvider with ChangeNotifier {
 
   List<CartItem> get items => List.unmodifiable(_items);
 
+  // 153-12-7-13-9-6-3-2단계:
+  // 로그인 계정 변경 시 장바구니 갱신 상태 초기화
   void clearCartForAccountChange() {
+    _cartSessionVersion++;
+
+    _activeCartRefresh = null;
+    _isRefreshingCart = false;
+    _cartRefreshError = null;
+
     _items.clear();
+
     notifyListeners();
   }
 
