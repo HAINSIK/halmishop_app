@@ -219,6 +219,11 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
   // 146-2-1단계: 쇼핑몰 하단 메뉴 인덱스 정의
   static const int _homeTabIndex = 0;
   static const int _categoryTabIndex = 1;
+
+  // 153-12-7-13-9-6-5-2단계:
+  // 장바구니 탭 인덱스 정의
+  static const int _cartTabIndex = 2;
+
   static const int _orderTabIndex = 3;
 
   // 마이페이지는 추후 추가 예정
@@ -235,6 +240,17 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
   final List<String> categories = ['전체', '국·탕', '찌개·조림', '김치', '밑반찬', '기타'];
   final BanchanService _banchanService = BanchanService();
   late Future<List<Banchan>> _banchanFuture;
+
+  // 153-12-7-13-9-4-7-2단계:
+  // 상품 목록 조회 중복 요청 방지
+  Future<List<Banchan>>? _activeBanchanRequest;
+
+  // 153-12-7-13-9-4-7-7-3-2단계:
+  // 마지막 정상 상품 목록 및 조회 오류 상태 관리
+  List<Banchan> _lastSuccessfulBanchans = [];
+  String? _banchanLoadError;
+  bool _hasSuccessfulBanchanLoad = false;
+
   final GlobalKey<OrderListScreenState> _orderListKey =
       GlobalKey<OrderListScreenState>();
 
@@ -445,7 +461,9 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
         ? _orderTabIndex
         : _homeTabIndex;
 
-    _banchanFuture = _banchanService.fetchBanchanList();
+    // 153-12-7-13-9-4-7-2단계:
+    // 최초 조회에도 중복 요청 방지 적용
+    _banchanFuture = _requestBanchanList();
     _checkAdminRole();
 
     // 144-27-8단계: 메인 홈 진입 시 공지사항 조회
@@ -534,18 +552,297 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
       _currentNavigationIndex = 4;
     });
 
+    // LIVE 상품 목록 최신 상태 조회
+    _refreshBanchanList();
+
     debugPrint('🔴 LIVE 배너 클릭 → 라이브 상품 목록 화면 이동');
   }
 
+  // 153-12-7-13-9-4-7-2단계:
+  // 상품 목록 공통 갱신 및 중복 요청 방지
+  Future<List<Banchan>> _requestBanchanList() async {
+    final activeRequest = _activeBanchanRequest;
+
+    if (activeRequest != null) {
+      debugPrint('⏳ 상품 목록 조회 중 - 기존 요청 재사용');
+      return activeRequest;
+    }
+
+    debugPrint('🔄 할미샵 상품 목록 서버 조회');
+
+    final request = _loadBanchanListWithRecovery();
+    _activeBanchanRequest = request;
+
+    try {
+      return await request;
+    } finally {
+      // 153-12-7-13-9-4-7-7-4-4단계:
+      // 상품 조회 종료 및 재시도 버튼 상태 갱신
+      if (mounted) {
+        setState(() {
+          _activeBanchanRequest = null;
+        });
+      } else {
+        _activeBanchanRequest = null;
+      }
+    }
+  }
+
+  // 153-12-7-13-9-4-7-7-3-2단계:
+  // 상품 조회 실패 시 마지막 정상 목록 유지
+  Future<List<Banchan>> _loadBanchanListWithRecovery() async {
+    final products = await _banchanService.fetchBanchanList();
+    final loadError = _banchanService.lastBanchanLoadError;
+
+    if (!mounted) {
+      return products;
+    }
+
+    if (loadError != null) {
+      setState(() {
+        _banchanLoadError = loadError;
+      });
+
+      debugPrint(
+        '⚠️ 상품 목록 조회 실패 - 이전 정상 목록 '
+        '${_lastSuccessfulBanchans.length}개 유지',
+      );
+
+      return _lastSuccessfulBanchans;
+    }
+
+    setState(() {
+      _lastSuccessfulBanchans = List<Banchan>.of(products);
+      _hasSuccessfulBanchanLoad = true;
+      _banchanLoadError = null;
+    });
+
+    debugPrint('✅ 상품 목록 정상 갱신: ${products.length}개');
+
+    return _lastSuccessfulBanchans;
+  }
+
   Future<void> _refreshBanchanList() async {
-    debugPrint('🔄 할미샵 새로고침 실행됨!');
-    final future = _banchanService.fetchBanchanList();
+    if (!mounted) return;
+
+    // 이미 조회 중이면 기존 요청 완료까지 대기
+    final activeRequest = _activeBanchanRequest;
+
+    if (activeRequest != null) {
+      debugPrint('⏳ 상품 목록 새로고침 중복 요청 방지');
+      await activeRequest;
+      return;
+    }
+
+    final future = _requestBanchanList();
 
     setState(() {
       _banchanFuture = future;
     });
 
     await future;
+  }
+
+  // 153-12-7-13-9-6-5-2단계:
+  // 장바구니 진입 시 최신 상품 정보 공통 갱신
+  Future<void> _refreshCartOnEntry() async {
+    if (!mounted) return;
+
+    // 현재 장바구니 화면에서만 실행
+    if (_currentNavigationIndex != _cartTabIndex) {
+      return;
+    }
+
+    final cartProvider = context.read<CartProvider>();
+
+    debugPrint('🛒 장바구니 최신 상품 정보 확인 시작');
+
+    final result = await cartProvider.refreshCartProducts();
+
+    if (!mounted) return;
+
+    if (result.success) {
+      debugPrint('✅ 장바구니 최신 상품 정보 확인 완료');
+    } else {
+      debugPrint(
+        '⚠️ 장바구니 상품 정보 갱신 실패: '
+        '${result.errorMessage}',
+      );
+    }
+  }
+
+  // 153-12-7-13-9-4-7-3단계:
+  // 상품 상세화면 이동 및 복귀 시 상품 목록 자동 갱신
+  Future<void> _openBanchanDetail(Banchan banchan) async {
+    if (!mounted) return;
+
+    // 153-12-7-13-9-4-7-7-4-7단계:
+    // 최신 상품 정보 확인 중 상세화면 진입 보호
+    if (_activeBanchanRequest != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('최신 반찬 정보를 확인하고 있어요. 잠시만 기다려 주세요.'),
+          backgroundColor: Color(0xFF244C3A),
+        ),
+      );
+      return;
+    }
+
+    // 상품 조회 실패 상태에서 상세화면 진입 보호
+    if (_banchanLoadError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('최신 반찬 정보를 확인하지 못했어요. 다시 시도해 주세요.'),
+          backgroundColor: Color(0xFF244C3A),
+        ),
+      );
+      return;
+    }
+
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (detailContext) => BanchanDetailScreen(
+          banchan: banchan,
+          onNavigateToTab: (index) {
+            if (!mounted || !detailContext.mounted) return;
+
+            // 상품 상세화면 닫기
+            Navigator.pop(detailContext);
+
+            // 기존 메인 화면 탭 변경
+            setState(() {
+              _currentNavigationIndex = index;
+            });
+
+            // 153-12-7-13-9-6-5-4단계:
+            // 상품 상세화면에서 장바구니 이동 시 최신 정보 갱신
+            if (index == _cartTabIndex) {
+              _refreshCartOnEntry();
+            }
+
+            // 주문내역 탭 최신 정보 조회
+            if (index == _orderTabIndex) {
+              _orderListKey.currentState?.refreshOrders();
+            }
+          },
+        ),
+      ),
+    );
+
+    if (!mounted) return;
+
+    // 상세화면에서 복귀하면 최신 상품 목록 조회
+    debugPrint('🔄 상품 상세화면 복귀 - 상품 목록 자동 갱신');
+
+    await _refreshBanchanList();
+  }
+
+  // 153-12-7-13-9-4-7-7-4-1단계:
+  // 고객용 상품 목록 조회 오류 공통 안내
+  Widget _buildBanchanLoadError() {
+    final loadError = _banchanLoadError;
+
+    // 오류가 없으면 안내 영역 숨김
+    if (loadError == null) {
+      return const SizedBox.shrink();
+    }
+
+    final isLoading = _activeBanchanRequest != null;
+
+    final hasPreviousProducts =
+        _hasSuccessfulBanchanLoad && _lastSuccessfulBanchans.isNotEmpty;
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF4E5),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE4B67E)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Icon(
+                Icons.wifi_off_rounded,
+                color: Color(0xFFF47B08),
+                size: 26,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      hasPreviousProducts
+                          ? '반찬 목록을 갱신하지 못했어요.'
+                          : '반찬 목록을 불러오지 못했어요.',
+                      style: const TextStyle(
+                        color: Color(0xFF244C3A),
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      loadError,
+                      style: const TextStyle(
+                        color: Color(0xFF795548),
+                        fontSize: 12,
+                        height: 1.5,
+                      ),
+                    ),
+                    if (hasPreviousProducts) ...[
+                      const SizedBox(height: 4),
+                      const Text(
+                        '이전에 조회한 반찬을 보여드리고 있어요.',
+                        style: TextStyle(
+                          color: Color(0xFF795548),
+                          fontSize: 12,
+                          height: 1.5,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: isLoading
+                  ? null
+                  : () async {
+                      await _refreshBanchanList();
+                    },
+              icon: isLoading
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh, size: 18),
+              label: Text(isLoading ? '다시 불러오는 중...' : '다시 시도'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF244C3A),
+                foregroundColor: Colors.white,
+                minimumSize: const Size(0, 44),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -569,6 +866,12 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
           setState(() {
             _currentNavigationIndex = _categoryReturnIndex;
           });
+
+          // 장터홈으로 복귀할 때 최신 상품 목록 조회
+          if (_currentNavigationIndex == _homeTabIndex) {
+            await _refreshBanchanList();
+          }
+
           return;
         }
 
@@ -578,6 +881,10 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
           setState(() {
             _currentNavigationIndex = _homeTabIndex;
           });
+
+          // 장터홈 복귀 시 최신 상품 목록 조회
+          await _refreshBanchanList();
+
           return;
         }
 
@@ -586,6 +893,10 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
           setState(() {
             _currentNavigationIndex = _homeTabIndex;
           });
+
+          // 장터홈 복귀 시 최신 상품 목록 조회
+          await _refreshBanchanList();
+
           return;
         }
 
@@ -701,6 +1012,14 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                   );
 
                   if (!mounted) return;
+
+                  // 153-12-7-13-9-6-5-5단계:
+                  // 관리자센터 복귀 시 장바구니 최신 상품 정보 갱신
+                  if (_currentNavigationIndex == _cartTabIndex) {
+                    await _refreshCartOnEntry();
+
+                    if (!mounted) return;
+                  }
 
                   // 관리자센터에서 돌아오면 기존 데이터 새로고침
                   await _refreshBanchanList();
@@ -973,6 +1292,8 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                   _currentNavigationIndex = 4;
                 });
 
+                _refreshBanchanList();
+
                 debugPrint('🛒 장바구니 → 전체 반찬 목록 이동');
               },
             ), // 2: 장바구니//
@@ -993,6 +1314,8 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                   // 전체 상품목록으로 이동
                   _currentNavigationIndex = 4;
                 });
+
+                _refreshBanchanList();
 
                 debugPrint('📦 주문내역 → 전체 반찬 목록 이동');
               },
@@ -1025,6 +1348,18 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
             setState(() {
               _currentNavigationIndex = index;
             });
+
+            // 153-12-7-13-9-4-7-4단계:
+            // 홈 메뉴 선택 시 최신 상품 목록 조회
+            if (index == _homeTabIndex) {
+              _refreshBanchanList();
+            }
+
+            // 153-12-7-13-9-6-5-3단계:
+            // 장바구니 메뉴 선택 시 최신 상품 정보 갱신
+            if (index == _cartTabIndex) {
+              _refreshCartOnEntry();
+            }
 
             // 주문내역 메뉴 선택 시 최신 주문 조회
             if (index == _orderTabIndex) {
@@ -1360,6 +1695,10 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                 ],
               ),
             ),
+            // 153-12-7-13-9-4-7-7-4-2단계:
+            // 장터홈 상품 목록 조회 오류 안내
+            _buildBanchanLoadError(),
+
             // 143-10-1단계: 젊은할미 공지사항 안내
             // 143-10-5단계: 공지사항 표시 여부 적용
             // 146-3-12-5단계: 지정된 대표 공지가 있을 때만 홈 공지 표시
@@ -1619,28 +1958,40 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
               ),
 
             // 153-11-9-11-6-8-6-3단계: 배너 위치 표시 영역만 개별 갱신
+            // 153-12-2-7-3-A-1단계: 배너 인디케이터 가로 오버플로우 방지
             if (_banners.length > 1)
               ValueListenableBuilder<int>(
                 valueListenable: _bannerIndexNotifier,
                 builder: (context, currentIndex, child) {
-                  return Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: List.generate(_banners.length, (index) {
-                      final bool isSelected = index == currentIndex;
+                  return LayoutBuilder(
+                    builder: (context, constraints) {
+                      final requiredWidth = 24.0 + (_banners.length - 1) * 13.0;
 
-                      return AnimatedContainer(
-                        duration: const Duration(milliseconds: 250),
-                        width: isSelected ? 18 : 7,
-                        height: 7,
-                        margin: const EdgeInsets.symmetric(horizontal: 3),
-                        decoration: BoxDecoration(
-                          color: isSelected
-                              ? const Color(0xFFF47B08)
-                              : const Color(0xFFD5D5D5),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
+                      // 화면 너비가 부족하면 위치 표시 영역만 숨김
+                      if (constraints.maxWidth < requiredWidth) {
+                        return const SizedBox(height: 7);
+                      }
+
+                      return Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: List.generate(_banners.length, (index) {
+                          final bool isSelected = index == currentIndex;
+
+                          return AnimatedContainer(
+                            duration: const Duration(milliseconds: 250),
+                            width: isSelected ? 18 : 7,
+                            height: 7,
+                            margin: const EdgeInsets.symmetric(horizontal: 3),
+                            decoration: BoxDecoration(
+                              color: isSelected
+                                  ? const Color(0xFFF47B08)
+                                  : const Color(0xFFD5D5D5),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          );
+                        }),
                       );
-                    }),
+                    },
                   );
                 },
               ),
@@ -1892,12 +2243,14 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
               // 147-3-4-1단계: 추천 반찬 더보기 카드
               if (hasMore && index == recommended.length) {
                 return GestureDetector(
-                  // 147-3-4-3단계: 추천 반찬 전체 목록으로 이동
                   onTap: () {
                     setState(() {
                       _showRecommendedSelection = true;
                       _currentNavigationIndex = 5;
                     });
+
+                    // 추천 반찬 전체 목록 최신 상태 조회
+                    _refreshBanchanList();
                   },
                   child: Container(
                     width: 145,
@@ -1965,30 +2318,7 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                 child: InkWell(
                   borderRadius: BorderRadius.circular(14),
                   // 153-5-2-14단계: 추천 반찬 상세화면 하단 탭 연결
-                  onTap: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => BanchanDetailScreen(
-                          banchan: banchan,
-                          onNavigateToTab: (index) {
-                            // 상품 상세화면 닫기
-                            Navigator.pop(context);
-
-                            // 기존 메인 화면 탭 변경
-                            setState(() {
-                              _currentNavigationIndex = index;
-                            });
-
-                            // 주문내역 탭 새로고침
-                            if (index == _orderTabIndex) {
-                              _orderListKey.currentState?.refreshOrders();
-                            }
-                          },
-                        ),
-                      ),
-                    );
-                  },
+                  onTap: () => _openBanchanDetail(banchan),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -2119,6 +2449,10 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
       // 4번 인덱스: 카테고리별 상품 목록 화면
       _currentNavigationIndex = 4;
     });
+
+    // 153-12-7-13-9-4-7-5단계:
+    // 카테고리 상품 목록 진입 시 최신 상품 조회
+    _refreshBanchanList();
   }
 
   // 146-2-6-2단계: 카테고리별 상품 목록 화면
@@ -2141,6 +2475,11 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                     setState(() {
                       _currentNavigationIndex = _categoryReturnIndex;
                     });
+
+                    // 장터홈 복귀 시 최신 상품 조회
+                    if (_currentNavigationIndex == _homeTabIndex) {
+                      _refreshBanchanList();
+                    }
                   },
                 ),
                 const SizedBox(width: 8),
@@ -2159,6 +2498,10 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
               ],
             ),
           ),
+
+          // 153-12-7-13-9-4-7-7-4-3단계:
+          // 카테고리 및 LIVE 상품 목록 조회 오류 안내
+          _buildBanchanLoadError(),
 
           // 기존 상품 목록 재활용
           _buildFoodList(_selectedCategory),
@@ -2227,12 +2570,14 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                   // 147-2-4-6단계: 마지막 더보기 카드
                   if (hasMore && index == todayPrepared.length) {
                     return GestureDetector(
-                      // 147-3-4-3단계: 지금 준비된 반찬 전체 목록으로 이동
                       onTap: () {
                         setState(() {
                           _showRecommendedSelection = false;
                           _currentNavigationIndex = 5;
                         });
+
+                        // 지금 준비된 반찬 전체 목록 최신 상태 조회
+                        _refreshBanchanList();
                       },
                       child: Container(
                         width: 145,
@@ -2306,30 +2651,7 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       // 153-5-2-16단계: 지금 준비된 반찬 상세화면 하단 탭 연결
-                      onTap: () {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (context) => BanchanDetailScreen(
-                              banchan: banchan,
-                              onNavigateToTab: (index) {
-                                // 상품 상세화면 닫기
-                                Navigator.pop(context);
-
-                                // 기존 메인 화면 탭 변경
-                                setState(() {
-                                  _currentNavigationIndex = index;
-                                });
-
-                                // 주문내역 탭 새로고침
-                                if (index == _orderTabIndex) {
-                                  _orderListKey.currentState?.refreshOrders();
-                                }
-                              },
-                            ),
-                          ),
-                        );
-                      },
+                      onTap: () => _openBanchanDetail(banchan),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -2416,18 +2738,35 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
     return FutureBuilder<List<Banchan>>(
       future: _banchanFuture,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
+        // 153-12-7-13-9-4-7-7-4-5단계:
+        // 최초 상품 조회 중에만 전체 로딩 표시
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            !_hasSuccessfulBanchanLoad) {
+          return const Center(
+            child: CircularProgressIndicator(color: Color(0xFF244C3A)),
+          );
         }
         if (snapshot.hasError) {
           return Center(child: Text('오류 발생:\n${snapshot.error}'));
         }
-        if (snapshot.data == null || snapshot.data!.isEmpty) {
+        // 재조회 중에는 마지막 정상 상품 목록 사용
+        final List<Banchan> products =
+            snapshot.connectionState == ConnectionState.waiting
+            ? _lastSuccessfulBanchans
+            : (snapshot.data ?? _lastSuccessfulBanchans);
+
+        if (products.isEmpty) {
+          // 153-12-7-13-9-4-7-7-4-6단계:
+          // 조회 실패 시 정상 빈 목록 안내 중복 표시 방지
+          if (_banchanLoadError != null || _activeBanchanRequest != null) {
+            return const SizedBox.shrink();
+          }
+
           return const Center(child: Text('맛있는 반찬을 준비 중입니다.'));
         }
 
         // 1차 필터링: 카테고리
-        List<Banchan> filteredList = snapshot.data!;
+        List<Banchan> filteredList = products;
         if (category != '전체') {
           filteredList = filteredList
               .where((item) => item.category == category)
@@ -2456,6 +2795,12 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
         }
 
         if (filteredList.isEmpty) {
+          // 조회 실패 또는 재조회 중에는
+          // 카테고리 상품 없음 안내 표시하지 않음
+          if (_banchanLoadError != null || _activeBanchanRequest != null) {
+            return const SizedBox.shrink();
+          }
+
           return Center(
             child: Text(
               _showOnlyLive
@@ -2499,29 +2844,9 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                   return;
                 }
 
-                // 153-5-2-6단계: 상품 상세화면에서 메인 탭으로 이동
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => BanchanDetailScreen(
-                      banchan: banchan,
-                      onNavigateToTab: (index) {
-                        // 상세화면을 닫고 기존 메인 화면으로 복귀
-                        Navigator.pop(context);
-
-                        // 기존 메인 화면의 탭 변경
-                        setState(() {
-                          _currentNavigationIndex = index;
-                        });
-
-                        // 주문내역 탭은 최신 주문정보 새로고침
-                        if (index == _orderTabIndex) {
-                          _orderListKey.currentState?.refreshOrders();
-                        }
-                      },
-                    ),
-                  ),
-                );
+                // 153-12-7-13-9-4-7-3단계:
+                // 공통 상세화면 이동 및 복귀 시 자동 갱신
+                _openBanchanDetail(banchan);
               },
               child: Card(
                 clipBehavior: Clip.antiAlias,
@@ -2729,6 +3054,9 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                   setState(() {
                     _currentNavigationIndex = _homeTabIndex;
                   });
+
+                  // 장터홈 복귀 시 최신 상품 조회
+                  _refreshBanchanList();
                 },
               ),
               const SizedBox(width: 8),
@@ -2754,10 +3082,19 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
         ),
         Expanded(
           child: SingleChildScrollView(
-            child: _buildFoodList(
-              '전체',
-              onlyTodayPrepared: !isRecommended,
-              onlyRecommended: isRecommended,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // 153-12-7-13-9-4-7-7-4-3단계:
+                // 추천 및 지금 준비된 반찬 조회 오류 안내
+                _buildBanchanLoadError(),
+
+                _buildFoodList(
+                  '전체',
+                  onlyTodayPrepared: !isRecommended,
+                  onlyRecommended: isRecommended,
+                ),
+              ],
             ),
           ),
         ),

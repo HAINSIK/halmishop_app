@@ -165,7 +165,10 @@ class BanchanService {
   Future<bool> updateProduct({
     required int productId,
     required String name,
-    required int price,
+
+    // 153-12-5-7-6-2단계: 대표가격 선택적 전달
+    int? price,
+
     required String category,
     required String description,
     required String imageUrl,
@@ -203,7 +206,10 @@ class BanchanService {
             },
             body: jsonEncode({
               'name': name,
-              'price': price,
+
+              // 153-12-5-7-6-3단계: 대표가격 조건부 전송
+              if (price != null) 'price': price,
+
               'category': category,
               'description': description,
               'imageUrl': imageUrl,
@@ -353,6 +359,71 @@ class BanchanService {
     }
   }
 
+  // 153-12-7-13-9-3-5-2단계: 관리자 상세사진 조회 실패 메시지
+  String? lastAdminDetailImageLoadError;
+
+  // 153-12-7-13-9-3-5-2단계: 관리자 전용 상세사진 목록 조회
+  // 고객 노출 및 판매 상태와 관계없이 조회
+  Future<List<Map<String, dynamic>>> fetchAdminProductDetailImages(
+    int productId,
+  ) async {
+    lastAdminDetailImageLoadError = null;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('jwt_token');
+
+      if (token == null || token.isEmpty) {
+        lastAdminDetailImageLoadError = '로그인 정보가 없습니다. 다시 로그인해 주세요.';
+
+        debugPrint('관리자 상세사진 조회 실패: 로그인 정보 없음');
+        return [];
+      }
+
+      final response = await http
+          .get(
+            Uri.parse('$baseUrl/$productId/images/admin'),
+            headers: {'Authorization': 'Bearer $token'},
+          )
+          .timeout(const Duration(seconds: 15));
+
+      if (response.statusCode == 200) {
+        final List<dynamic> data = jsonDecode(utf8.decode(response.bodyBytes));
+
+        final images = data
+            .map((item) => Map<String, dynamic>.from(item))
+            .toList();
+
+        debugPrint('관리자 상세사진 조회 성공: 상품 ID $productId / ${images.length}개');
+
+        return images;
+      }
+
+      if (response.statusCode == 401) {
+        lastAdminDetailImageLoadError = '로그인이 만료되었습니다. 다시 로그인해 주세요.';
+      } else if (response.statusCode == 403) {
+        lastAdminDetailImageLoadError = '관리자 권한이 필요합니다.';
+      } else if (response.statusCode == 404) {
+        lastAdminDetailImageLoadError = '존재하지 않는 상품입니다.';
+      } else {
+        lastAdminDetailImageLoadError = '상세사진 조회에 실패했습니다. 다시 시도해 주세요.';
+      }
+
+      debugPrint(
+        '관리자 상세사진 조회 실패 (${response.statusCode}): '
+        '${utf8.decode(response.bodyBytes)}',
+      );
+
+      return [];
+    } catch (e) {
+      lastAdminDetailImageLoadError = '상세사진을 불러오지 못했습니다. 다시 시도해 주세요.';
+
+      debugPrint('관리자 상세사진 조회 통신 오류: $e');
+
+      return [];
+    }
+  }
+
   // 149-4-9-6단계: 상품 상세사진 개별 삭제
   Future<bool> deleteProductDetailImage({
     required int productId,
@@ -472,19 +543,97 @@ class BanchanService {
     }
   }
 
+  // 153-12-7-13-9-4-7-7-2단계:
+  // 고객용 상품 목록 조회 오류 상태 관리
+  String? lastBanchanLoadError;
+
   Future<List<Banchan>> fetchBanchanList() async {
+    lastBanchanLoadError = null;
+
     try {
       final response = await http
           .get(Uri.parse(baseUrl))
           .timeout(const Duration(seconds: 15));
+
       if (response.statusCode == 200) {
         final List<dynamic> data = jsonDecode(utf8.decode(response.bodyBytes));
-        return data.map((json) => Banchan.fromJson(json)).toList();
+
+        final products = data.map((json) => Banchan.fromJson(json)).toList();
+
+        debugPrint('고객용 상품 목록 조회 성공: ${products.length}개');
+
+        return products;
       }
+
+      lastBanchanLoadError = '반찬 목록을 불러오지 못했습니다. 다시 시도해 주세요.';
+
       debugPrint('반찬 목록 로드 실패 코드: ${response.statusCode}');
+
       return [];
     } catch (e) {
+      lastBanchanLoadError = '서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.';
+
       debugPrint('반찬 목록 조회 중 오류: $e');
+
+      return [];
+    }
+  }
+
+  // 153-12-7-13-8-2단계: 관리자 전체 상품 조회 실패 메시지
+  String? lastAdminProductLoadError;
+
+  // 153-12-7-13-8-2단계: 관리자 전용 전체 상품 조회
+  // 판매 상태 및 고객 노출 상태와 관계없이 전체 상품 조회
+  Future<List<Banchan>> fetchAdminBanchanList() async {
+    lastAdminProductLoadError = null;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('jwt_token');
+
+      if (token == null || token.isEmpty) {
+        lastAdminProductLoadError = '로그인 정보가 없습니다. 다시 로그인해 주세요.';
+
+        debugPrint('관리자 상품 조회 실패: 로그인 정보 없음');
+        return [];
+      }
+
+      final response = await http
+          .get(
+            Uri.parse('$baseUrl/admin'),
+            headers: {'Authorization': 'Bearer $token'},
+          )
+          .timeout(const Duration(seconds: 15));
+
+      if (response.statusCode == 200) {
+        final List<dynamic> data = jsonDecode(utf8.decode(response.bodyBytes));
+
+        final products = data.map((json) => Banchan.fromJson(json)).toList();
+
+        debugPrint('관리자 전체 상품 조회 성공: ${products.length}개');
+
+        return products;
+      }
+
+      if (response.statusCode == 401) {
+        lastAdminProductLoadError = '로그인이 만료되었습니다. 다시 로그인해 주세요.';
+      } else if (response.statusCode == 403) {
+        lastAdminProductLoadError = '관리자 권한이 필요합니다.';
+      } else {
+        lastAdminProductLoadError = '상품 목록 조회에 실패했습니다. 다시 시도해 주세요.';
+      }
+
+      debugPrint(
+        '관리자 상품 조회 실패 (${response.statusCode}): '
+        '${utf8.decode(response.bodyBytes)}',
+      );
+
+      return [];
+    } catch (e) {
+      lastAdminProductLoadError = '상품 목록을 불러오지 못했습니다. 다시 시도해 주세요.';
+
+      debugPrint('관리자 상품 조회 통신 오류: $e');
+
       return [];
     }
   }

@@ -7,6 +7,10 @@ import 'package:image_picker/image_picker.dart';
 import 'package:flutter/foundation.dart';
 
 import '../services/api_config.dart';
+// 153-12-5-7-2단계: 판매 옵션 관리 화면 연결
+// 153-12-5-7-5-1단계: 기존 상품 판매 옵션 조회
+import '../services/product_option_service.dart';
+import 'product_option_manage_screen.dart';
 
 import 'package:halmishop_app/utils/image_url_helper.dart';
 
@@ -44,6 +48,25 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
   bool _isSaleEnabled = true;
   bool _isUpdatingSaleStatus = false;
 
+  // 153-12-5-7-5-1단계: 상품별 판매 옵션 조회 서비스
+  final ProductOptionService _productOptionService = ProductOptionService();
+
+  // 판매 옵션 조회 상태
+  bool _isLoadingProductOptions = true;
+
+  // 판매 옵션 등록 여부
+  bool _hasProductOptions = false;
+
+  // 판매 옵션 조회 오류
+  String? _productOptionsError;
+
+  // 153-12-5-7-5-4단계: 대표가격 및 내용량 직접 수정 가능 여부
+  bool get _canEditPriceAndNetWeight {
+    return !_isLoadingProductOptions &&
+        _productOptionsError == null &&
+        !_hasProductOptions;
+  }
+
   // 149-3-32단계: 대표사진 변경 준비
   final ImagePicker _imagePicker = ImagePicker();
 
@@ -54,7 +77,18 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
   List<Map<String, dynamic>> _detailImages = [];
 
   // 상세사진 조회 중 여부
-  bool _isLoadingDetailImages = true;
+  bool _isLoadingDetailImages = false;
+
+  // 153-12-7-13-9-3-5-4-2단계: 관리자 상세사진 조회 서비스
+  final BanchanService _detailImageService = BanchanService();
+
+  // 상세사진 조회 실패 메시지
+  String? _detailImagesError;
+
+  // 153-12-7-13-9-3-5-5-1단계: 상세사진 관리 가능 여부
+  bool get _canManageDetailImages {
+    return !_isSaving && !_isLoadingDetailImages && _detailImagesError == null;
+  }
 
   // 149-4-5단계: 새로 추가할 상세사진 목록
   final List<XFile> _selectedDetailImages = [];
@@ -116,6 +150,9 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
 
     // 149-4-3단계: 기존 상세사진 조회
     _loadDetailImages();
+
+    // 153-12-5-7-5-3단계: 기존 상품 판매 옵션 자동 조회
+    _loadProductOptions();
   }
 
   @override
@@ -140,23 +177,101 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
     super.dispose();
   }
 
-  // 149-4-3단계: 기존 상세사진 불러오기
+  // 153-12-5-8-2단계: 판매 옵션 조회 및 대표정보 자동 갱신
+  Future<void> _loadProductOptions() async {
+    if (!mounted) return;
+
+    setState(() {
+      _isLoadingProductOptions = true;
+      _productOptionsError = null;
+    });
+
+    try {
+      final options = await _productOptionService.fetchAllOptions(
+        widget.product.id,
+      );
+
+      if (!mounted) return;
+
+      // 서버에서 지정한 기본 판매 옵션 확인
+      final defaultOptions = options
+          .where((option) => option.isDefault && option.isSaleEnabled)
+          .toList();
+
+      // 판매 옵션이 있지만 정상적인 기본 옵션이 없는 경우
+      if (options.isNotEmpty && defaultOptions.length != 1) {
+        setState(() {
+          _hasProductOptions = true;
+          _isLoadingProductOptions = false;
+          _productOptionsError = '기본 판매 옵션 정보를 확인해 주세요.';
+        });
+        return;
+      }
+
+      setState(() {
+        _hasProductOptions = options.isNotEmpty;
+        _isLoadingProductOptions = false;
+        _productOptionsError = null;
+
+        // 기본 판매 옵션의 대표가격 및 내용량 반영
+        if (defaultOptions.length == 1) {
+          final defaultOption = defaultOptions.first;
+
+          _priceController.text = defaultOption.regularPrice.toString();
+
+          _netWeightController.text = defaultOption.netWeight;
+        }
+      });
+    } on ProductOptionException catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        _isLoadingProductOptions = false;
+        _productOptionsError = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+
+      setState(() {
+        _isLoadingProductOptions = false;
+        _productOptionsError = '판매 옵션 정보를 불러오지 못했습니다.';
+      });
+    }
+  }
+
+  // 153-12-7-13-9-3-5-4-2단계: 관리자 전용 상세사진 불러오기
   Future<void> _loadDetailImages() async {
-    final images = await BanchanService().fetchProductDetailImages(
+    // 중복 조회 및 화면 종료 후 요청 방지
+    if (!mounted || _isLoadingDetailImages) return;
+
+    setState(() {
+      _isLoadingDetailImages = true;
+      _detailImagesError = null;
+    });
+
+    final images = await _detailImageService.fetchAdminProductDetailImages(
       widget.product.id,
     );
 
     if (!mounted) return;
 
+    final error = _detailImageService.lastAdminDetailImageLoadError;
+
     setState(() {
-      _detailImages = images;
+      // 정상 조회된 경우에만 기존 사진 목록 교체
+      if (error == null) {
+        _detailImages = images;
+      }
+
+      // 조회 실패 시 기존 사진 목록 유지
+      _detailImagesError = error;
       _isLoadingDetailImages = false;
     });
   }
 
   // 149-4-9-7단계: 등록된 상세사진 개별 삭제
   Future<void> _deleteDetailImage(int imageId) async {
-    if (_isSaving) return;
+    if (!mounted || !_canManageDetailImages) return;
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -179,7 +294,9 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
       ),
     );
 
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted || !_canManageDetailImages) {
+      return;
+    }
 
     setState(() {
       _isSaving = true;
@@ -192,24 +309,37 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
 
     if (!mounted) return;
 
-    if (success) {
-      await _loadDetailImages();
-    }
+    // 153-12-7-13-9-3-5-5-4단계:
+    // 삭제 요청 결과와 관계없이 서버의 최신 목록 재조회
+    await _loadDetailImages();
 
     if (!mounted) return;
+
+    final reloadFailed = _detailImagesError != null;
 
     setState(() {
       _isSaving = false;
     });
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(success ? '상세사진이 삭제되었습니다.' : '상세사진 삭제에 실패했습니다.')),
-    );
+    final String message;
+
+    if (reloadFailed) {
+      message = success
+          ? '상세사진 삭제 완료. 목록을 다시 조회해 주세요.'
+          : '삭제 결과를 확인할 수 없습니다. 목록을 다시 조회해 주세요.';
+    } else {
+      message = success
+          ? '상세사진이 삭제되었습니다.'
+          : '삭제 요청에 실패했습니다. 갱신된 사진 목록을 확인해 주세요.';
+    }
+
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   // 149-4-10-6단계: 상세사진 순서를 한 칸 이동
   Future<void> _moveDetailImage(int index, int direction) async {
-    if (_isSaving || _isLoadingDetailImages) return;
+    if (!mounted || !_canManageDetailImages) return;
 
     final targetIndex = index + direction;
 
@@ -245,34 +375,46 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
 
     if (!mounted) return;
 
-    if (success) {
-      // 서버 저장 성공 시에만 화면 순서 변경
-      setState(() {
-        _detailImages = reorderedImages;
-      });
-    }
+    // 153-12-7-13-9-3-5-5-4단계:
+    // 순서 변경 요청 결과와 관계없이 서버의 최신 목록 재조회
+    await _loadDetailImages();
+
+    if (!mounted) return;
+
+    final reloadFailed = _detailImagesError != null;
 
     setState(() {
       _isSaving = false;
     });
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(success ? '상세사진 순서가 변경되었습니다.' : '상세사진 순서 변경에 실패했습니다.'),
-      ),
-    );
+    final String message;
+
+    if (reloadFailed) {
+      message = success
+          ? '순서 변경 완료. 목록을 다시 조회해 주세요.'
+          : '순서 변경 결과를 확인할 수 없습니다. 목록을 다시 조회해 주세요.';
+    } else {
+      message = success
+          ? '상세사진 순서가 변경되었습니다.'
+          : '순서 변경 요청에 실패했습니다. 갱신된 사진 목록을 확인해 주세요.';
+    }
+
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   // 149-4-5단계: 상세사진 여러 장 선택
   Future<void> _pickDetailImages() async {
-    if (_isSaving) return;
+    if (!mounted || !_canManageDetailImages) return;
 
     try {
       final List<XFile> images = await _imagePicker.pickMultiImage(
         imageQuality: 85,
       );
 
-      if (images.isEmpty || !mounted) return;
+      if (images.isEmpty || !mounted || !_canManageDetailImages) {
+        return;
+      }
 
       setState(() {
         final existingPaths = _selectedDetailImages
@@ -331,20 +473,77 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
     }
   }
 
+  // 153-12-5-7-3단계: 판매 옵션 관리 화면 이동
+  Future<void> _openProductOptionManage() async {
+    if (_isSaving || _isUpdatingSaleStatus) return;
+
+    // 상품 수정 화면의 키보드 닫기
+    FocusScope.of(context).unfocus();
+
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute<void>(
+        builder: (context) => ProductOptionManageScreen(
+          productId: widget.product.id,
+          productName: widget.product.name,
+        ),
+      ),
+    );
+
+    if (!mounted) return;
+
+    // 153-12-5-8-3단계: 판매 옵션 관리 화면 복귀 후 최신 대표정보 갱신
+    await _loadProductOptions();
+  }
+
   // 149-3-27단계: 상품 기본 정보 저장
   Future<void> _saveProduct() async {
-    if (_isSaving) return;
+    if (!mounted || _isSaving) return;
+
+    // 153-12-7-13-9-3-5-5-3단계: 상세사진 업로드 보호
+    if (_selectedDetailImages.isNotEmpty && !_canManageDetailImages) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            '상세사진 조회를 완료하거나 '
+            '새로 선택한 상세사진을 취소한 후 저장해 주세요.',
+          ),
+          backgroundColor: Color(0xFFF47B08),
+        ),
+      );
+      return;
+    }
+
+    // 153-12-5-7-6-6-3-3단계: 저장 시점의 옵션 상태 고정
+    final canEditPriceAndNetWeight = _canEditPriceAndNetWeight;
 
     final name = _nameController.text.trim();
     final price = int.tryParse(_priceController.text.trim());
     final description = _descriptionController.text.trim();
+    final netWeight = _netWeightController.text.trim();
 
-    // 입력값 확인
-    if (name.isEmpty || price == null || price < 0) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('상품명과 올바른 판매 가격을 입력해 주세요.')));
+    // 153-12-5-7-6-4단계: 상품명 필수 입력 확인
+    if (name.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('상품명을 입력해 주세요.')));
       return;
+    }
+
+    // 판매 옵션이 없는 과거 상품만 가격 및 내용량 검증
+    if (canEditPriceAndNetWeight) {
+      if (price == null || price <= 0) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('판매 가격은 1원 이상 입력해 주세요.')));
+        return;
+      }
+
+      if (netWeight.isEmpty || netWeight.length > 100) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('내용량을 1~100자 이내로 입력해 주세요.')),
+        );
+        return;
+      }
     }
 
     if (_selectedCategory.trim().isEmpty) {
@@ -387,7 +586,10 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
     final success = await banchanService.updateProduct(
       productId: widget.product.id,
       name: name,
-      price: price,
+
+      // 153-12-5-7-6-5단계: 판매 옵션 없는 상품만 가격 전달
+      price: canEditPriceAndNetWeight ? price : null,
+
       category: _selectedCategory,
       description: description,
       imageUrl: imageUrl,
@@ -398,7 +600,10 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
       storageMethod: _storageMethodController.text.trim(),
       allergenInfo: _allergenInfoController.text.trim(),
       foodType: _foodTypeController.text.trim(),
-      netWeight: _netWeightController.text.trim(),
+
+      // 153-12-5-7-6-5단계: 판매 옵션 없는 상품만 내용량 전달
+      netWeight: canEditPriceAndNetWeight ? netWeight : null,
+
       ingredients: _ingredientsController.text.trim(),
       manufacturer: _manufacturerController.text.trim(),
 
@@ -664,9 +869,61 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
 
               const SizedBox(height: 12),
 
+              // 153-12-7-13-9-3-5-4-3단계: 상세사진 조회 오류 표시
+              if (!_isLoadingDetailImages && _detailImagesError != null) ...[
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFF0E5),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    children: [
+                      const Icon(
+                        Icons.error_outline,
+                        size: 32,
+                        color: Color(0xFFF47B08),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _detailImagesError!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Color(0xFF1F4D3A),
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      if (_detailImages.isNotEmpty)
+                        const Text(
+                          '이전에 조회한 상세사진입니다.',
+                          textAlign: TextAlign.center,
+                        ),
+                      const Text(
+                        '정상 조회가 완료되기 전에는 '
+                        '상세사진을 관리할 수 없습니다.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 12, color: Colors.black54),
+                      ),
+                      const SizedBox(height: 12),
+                      OutlinedButton.icon(
+                        onPressed: _isSaving ? null : _loadDetailImages,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('다시 시도'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF1F4D3A),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+
               if (_isLoadingDetailImages)
                 const Center(child: CircularProgressIndicator())
-              else if (_detailImages.isEmpty)
+              else if (_detailImages.isEmpty && _detailImagesError == null)
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 20),
                   child: Center(
@@ -676,7 +933,7 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
                     ),
                   ),
                 )
-              else
+              else if (_detailImages.isNotEmpty)
                 Wrap(
                   spacing: 10,
                   runSpacing: 10,
@@ -733,7 +990,7 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
                           top: 2,
                           right: 2,
                           child: IconButton(
-                            onPressed: _isSaving
+                            onPressed: !_canManageDetailImages
                                 ? null
                                 : () {
                                     final imageId = image['id'];
@@ -741,7 +998,9 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
                                       _deleteDetailImage(imageId);
                                     }
                                   },
-                            icon: const Icon(Icons.cancel, color: Colors.red),
+                            icon: const Icon(Icons.cancel),
+                            color: Colors.red,
+                            disabledColor: Colors.grey,
                             tooltip: '상세사진 삭제',
                             padding: EdgeInsets.zero,
                             constraints: const BoxConstraints(),
@@ -761,7 +1020,8 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
                                 color: Colors.white,
                                 borderRadius: BorderRadius.circular(20),
                                 child: IconButton(
-                                  onPressed: (_isSaving || index == 0)
+                                  onPressed:
+                                      (!_canManageDetailImages || index == 0)
                                       ? null
                                       : () => _moveDetailImage(index, -1),
                                   icon: const Icon(Icons.chevron_left),
@@ -782,7 +1042,7 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
                                 borderRadius: BorderRadius.circular(20),
                                 child: IconButton(
                                   onPressed:
-                                      (_isSaving ||
+                                      (!_canManageDetailImages ||
                                           index == _detailImages.length - 1)
                                       ? null
                                       : () => _moveDetailImage(index, 1),
@@ -811,7 +1071,7 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
               SizedBox(
                 width: double.infinity,
                 child: OutlinedButton.icon(
-                  onPressed: _isSaving ? null : _pickDetailImages,
+                  onPressed: _canManageDetailImages ? _pickDetailImages : null,
                   icon: const Icon(Icons.add_photo_alternate_outlined),
                   label: const Text('상세사진 추가'),
                   style: OutlinedButton.styleFrom(
@@ -925,15 +1185,65 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
               ),
               const SizedBox(height: 16),
 
+              // 153-12-5-7-5-5단계: 대표 판매가격 읽기 전용 처리
               TextField(
                 controller: _priceController,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: '판매 가격',
+                readOnly: !_canEditPriceAndNetWeight,
+                decoration: InputDecoration(
+                  labelText: '대표 판매가격',
                   suffixText: '원',
-                  border: OutlineInputBorder(),
+                  border: const OutlineInputBorder(),
+                  filled: !_canEditPriceAndNetWeight,
+                  fillColor: !_canEditPriceAndNetWeight
+                      ? Colors.grey.shade100
+                      : null,
+                  prefixIcon: !_canEditPriceAndNetWeight
+                      ? const Icon(Icons.lock_outline, size: 20)
+                      : null,
+                  helperText: _isLoadingProductOptions
+                      ? '판매 옵션 정보를 확인하고 있습니다.'
+                      : _productOptionsError != null
+                      ? '판매 옵션 조회 실패 · 가격 수정 제한'
+                      : _hasProductOptions
+                      ? '판매 옵션에서 가격을 변경할 수 있습니다.'
+                      : '기본 판매 옵션 생성을 위한 가격입니다.',
+                  helperMaxLines: 2,
                 ),
               ),
+
+              const SizedBox(height: 12),
+
+              // 153-12-5-7-4단계: 판매 옵션 관리 버튼
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: (_isSaving || _isUpdatingSaleStatus)
+                      ? null
+                      : _openProductOptionManage,
+                  icon: const Icon(Icons.settings_outlined),
+                  label: const Text(
+                    '판매 옵션 관리',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1F4D3A),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 15),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: 8),
+
+              const Text(
+                '상품별 판매가격과 내용량을 관리할 수 있습니다.',
+                style: TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+
               const SizedBox(height: 16),
 
               TextField(
@@ -1031,11 +1341,28 @@ class _ProductEditScreenState extends State<ProductEditScreen> {
               ),
               const SizedBox(height: 16),
 
+              // 153-12-5-7-5-6단계: 대표 내용량 읽기 전용 처리
               TextField(
                 controller: _netWeightController,
-                decoration: const InputDecoration(
-                  labelText: '내용량',
-                  border: OutlineInputBorder(),
+                readOnly: !_canEditPriceAndNetWeight,
+                decoration: InputDecoration(
+                  labelText: '대표 내용량',
+                  border: const OutlineInputBorder(),
+                  filled: !_canEditPriceAndNetWeight,
+                  fillColor: !_canEditPriceAndNetWeight
+                      ? Colors.grey.shade100
+                      : null,
+                  prefixIcon: !_canEditPriceAndNetWeight
+                      ? const Icon(Icons.lock_outline, size: 20)
+                      : null,
+                  helperText: _isLoadingProductOptions
+                      ? '판매 옵션 정보를 확인하고 있습니다.'
+                      : _productOptionsError != null
+                      ? '판매 옵션 조회 실패 · 내용량 수정 제한'
+                      : _hasProductOptions
+                      ? '판매 옵션에서 내용량을 변경할 수 있습니다.'
+                      : '기본 판매 옵션 생성을 위한 내용량입니다.',
+                  helperMaxLines: 2,
                 ),
               ),
               const SizedBox(height: 16),

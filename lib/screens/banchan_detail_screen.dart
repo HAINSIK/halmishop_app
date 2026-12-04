@@ -430,7 +430,7 @@ class _BanchanDetailScreenState extends State<BanchanDetailScreen> {
                             content: Text(
                               '👵 ${widget.banchan.name}이(가) 장바구니에 담겼구만유!',
                             ),
-                            backgroundColor: Colors.orange,
+                            backgroundColor: const Color(0xFF244C3A),
                             duration: const Duration(seconds: 2),
                           ),
                         );

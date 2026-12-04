@@ -14,6 +14,9 @@ class Banchan {
   final bool isSaleEnabled;
   // 153-4-3단계: 상품별 식품 표시정보
 
+  // 153-12-7-13-8-3단계: 상품 고객 노출 여부
+  final bool isVisible;
+
   // 원산지 정보
   final String originInfo;
 
@@ -51,6 +54,9 @@ class Banchan {
     this.isRecommended = false,
     this.isTodayPrepared = false,
     this.isSaleEnabled = true,
+    // 153-12-7-13-8-3단계: 고객 노출 기본값
+    this.isVisible = true,
+
     this.description = '', // 기존 Banchan 생성 코드와 호환
     // 153-4-4단계: 식품 표시정보 기본값
     this.originInfo = '',
@@ -131,6 +137,15 @@ class Banchan {
           json['saleEnabled'] == true ||
           json['saleEnabled'] == 1 ||
           json['saleEnabled']?.toString().toLowerCase() == 'true',
+
+      // 153-12-7-13-8-3단계: 서버의 고객 노출 상태 연결
+      isVisible:
+          json['visible'] == null ||
+          json['visible'] == true ||
+          json['visible'] == 1 ||
+          json['visible']?.toString().trim().toLowerCase() == 'true' ||
+          json['visible']?.toString().trim() == '1',
+
       // 153-4-5단계: 서버의 식품 표시정보 8개 연결
       originInfo: json['originInfo']?.toString() ?? '',
       shelfLife: json['shelfLife']?.toString() ?? '',

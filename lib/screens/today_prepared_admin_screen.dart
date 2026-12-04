@@ -21,23 +21,44 @@ class _TodayPreparedAdminScreenState extends State<TodayPreparedAdminScreen> {
   bool _isSaving = false;
   bool _hasError = false;
 
+  // 153-12-7-13-8-8단계: 관리자 상품 조회 오류 메시지
+  String? _loadError;
+
   @override
   void initState() {
     super.initState();
     _loadProducts();
   }
 
+  // 153-12-7-13-8-8단계: 관리자 전용 오늘 준비한 반찬 조회
   Future<void> _loadProducts() async {
+    if (!mounted) return;
+
     setState(() {
       _isLoading = true;
       _hasError = false;
+      _loadError = null;
     });
 
     try {
-      final products = await _service.fetchBanchanList();
+      final products = await _service.fetchAdminBanchanList();
 
       if (!mounted) return;
 
+      final loadError = _service.lastAdminProductLoadError;
+
+      // 조회 실패 시 기존 상품 목록 및 선택 상태 보호
+      if (loadError != null) {
+        setState(() {
+          _hasError = true;
+          _loadError = loadError;
+          _isLoading = false;
+        });
+
+        return;
+      }
+
+      // 정상 조회된 경우에만 상품 목록 갱신
       setState(() {
         _products = products;
 
@@ -54,13 +75,17 @@ class _TodayPreparedAdminScreenState extends State<TodayPreparedAdminScreen> {
 
       setState(() {
         _hasError = true;
+        _loadError = '상품을 불러오지 못했습니다. 다시 시도해 주세요.';
         _isLoading = false;
       });
     }
   }
 
   Future<void> _saveProducts() async {
-    if (_isSaving || _isLoading || _products.isEmpty) return;
+    // 153-12-7-13-8-8단계: 조회 실패 상태에서 저장 차단
+    if (_isSaving || _isLoading || _hasError || _products.isEmpty) {
+      return;
+    }
 
     setState(() => _isSaving = true);
 
@@ -116,7 +141,41 @@ class _TodayPreparedAdminScreenState extends State<TodayPreparedAdminScreen> {
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
           : _hasError
-          ? const Center(child: Text('상품을 불러오지 못했습니다.'))
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.error_outline,
+                      color: Color(0xFFF47B08),
+                      size: 48,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      _loadError ?? '상품을 불러오지 못했습니다.',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      '상품 조회가 완료되기 전에는 저장할 수 없습니다.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
+                    const SizedBox(height: 16),
+                    OutlinedButton.icon(
+                      onPressed: _loadProducts,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('다시 불러오기'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF244C3A),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
           : Column(
               children: [
                 Container(

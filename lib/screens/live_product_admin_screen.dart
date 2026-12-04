@@ -20,25 +20,47 @@ class _LiveProductAdminScreenState extends State<LiveProductAdminScreen> {
   bool _isSaving = false;
   bool _hasError = false;
 
+  // 153-12-7-13-8-6단계: 관리자 상품 조회 오류 메시지
+  String? _loadError;
+
   @override
   void initState() {
     super.initState();
     _loadProducts();
   }
 
+  // 153-12-7-13-8-6단계: 관리자 전용 라이브 상품 조회
   Future<void> _loadProducts() async {
+    if (!mounted) return;
+
     setState(() {
       _isLoading = true;
       _hasError = false;
+      _loadError = null;
     });
 
     try {
-      final products = await _service.fetchBanchanList();
+      final products = await _service.fetchAdminBanchanList();
 
       if (!mounted) return;
 
+      final loadError = _service.lastAdminProductLoadError;
+
+      // 상품 조회 실패 시 기존 목록 및 선택 상태 보호
+      if (loadError != null) {
+        setState(() {
+          _hasError = true;
+          _loadError = loadError;
+          _isLoading = false;
+        });
+
+        return;
+      }
+
+      // 정상 조회된 경우에만 상품 목록 및 선택 상태 갱신
       setState(() {
         _products = products;
+
         _selectedIds = products
             .where((product) => product.isLiveProduct)
             .map((product) => product.id)
@@ -51,13 +73,17 @@ class _LiveProductAdminScreenState extends State<LiveProductAdminScreen> {
 
       setState(() {
         _hasError = true;
+        _loadError = '상품을 불러오지 못했습니다. 다시 시도해 주세요.';
         _isLoading = false;
       });
     }
   }
 
   Future<void> _saveProducts() async {
-    if (_isSaving || _isLoading || _products.isEmpty) return;
+    // 153-12-7-13-8-6단계: 조회 실패 상태에서 저장 차단
+    if (_isSaving || _isLoading || _hasError || _products.isEmpty) {
+      return;
+    }
 
     setState(() => _isSaving = true);
 
@@ -85,23 +111,59 @@ class _LiveProductAdminScreenState extends State<LiveProductAdminScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('오늘의 라이브 상품 관리'),
-        backgroundColor: Colors.orangeAccent,
+        backgroundColor: const Color(0xFF244C3A),
+        foregroundColor: Colors.white,
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
           : _hasError
-          ? const Center(child: Text('상품을 불러오지 못했습니다.'))
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.error_outline,
+                      color: Color(0xFFF47B08),
+                      size: 48,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      _loadError ?? '상품을 불러오지 못했습니다.',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      '상품 조회가 완료되기 전에는 저장할 수 없습니다.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
+                    const SizedBox(height: 16),
+                    OutlinedButton.icon(
+                      onPressed: _loadProducts,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('다시 불러오기'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF1F4D3A),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
           : Column(
               children: [
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(16),
-                  color: Colors.orange.shade50,
+                  color: const Color(0xFFF8F4E9),
                   child: Text(
                     '오늘의 라이브 상품 ${_selectedIds.length}개 선택',
                     style: const TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.bold,
+                      color: Color(0xFF244C3A),
                     ),
                   ),
                 ),
@@ -115,7 +177,7 @@ class _LiveProductAdminScreenState extends State<LiveProductAdminScreen> {
                         value: _selectedIds.contains(product.id),
                         title: Text(product.name),
                         subtitle: Text('${product.price}원'),
-                        activeColor: Colors.orange,
+                        activeColor: const Color(0xFFF47B08),
                         onChanged: _isSaving
                             ? null
                             : (checked) {
@@ -141,7 +203,7 @@ class _LiveProductAdminScreenState extends State<LiveProductAdminScreen> {
                 ? null
                 : _saveProducts,
             style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.orange,
+              backgroundColor: const Color(0xFF244C3A),
               foregroundColor: Colors.white,
               minimumSize: const Size(double.infinity, 52),
             ),
