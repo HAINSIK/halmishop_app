@@ -27,51 +27,176 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _isLoading = false;
   bool _isPasswordVisible = false;
 
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-5-2-2-1단계:
+  // 일반 로그인 중복 실행 및 장바구니 복원 실패 보호
   void _handleLogin() async {
+    // 로그인 중복 실행 차단
+    if (_isLoading) return;
+
     if (!_formKey.currentState!.validate()) return;
 
     setState(() => _isLoading = true);
 
-    final request = LoginRequest(
-      phoneNumber: _phoneController.text.trim(),
-      password: _passwordController.text.trim(),
-    );
+    try {
+      final request = LoginRequest(
+        phoneNumber: _phoneController.text.trim(),
+        password: _passwordController.text.trim(),
+      );
 
-    final success = await _authService.login(request);
+      final success = await _authService.login(request);
 
-    setState(() => _isLoading = false);
-
-    if (success) {
       if (!mounted) return;
 
-      // 이전 회원의 장바구니가 화면에 남지 않도록 초기화
+      // 로그인 실패
+      if (!success) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('로그인에 실패했습니다. 정보를 다시 확인해주세요.')),
+        );
+
+        return;
+      }
+
+      // 이전 회원의 장바구니 초기화
       final cartProvider = context.read<CartProvider>();
+
       cartProvider.clearCartForAccountChange();
+      // 장바구니 복원 전 서버 로그인 인증 확인
+      final authStatus = await _authService.checkSavedTokenStatus();
+
+      if (!mounted) return;
+
+      // 정상 인증이 아니면 장바구니 복원 및 메인 화면 이동 차단
+      if (authStatus != 200) {
+        if (authStatus == 401 || authStatus == 403) {
+          await _authService.logout();
+
+          if (!mounted) return;
+        }
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              authStatus == 401 || authStatus == 403
+                  ? '로그인 인증정보가 유효하지 않아요.\n'
+                        '다시 로그인해 주세요.'
+                  : '로그인 인증정보를 확인하지 못했어요.\n'
+                        '잠시 후 다시 로그인해 주세요.',
+            ),
+            backgroundColor: const Color(0xFF80501F),
+            duration: const Duration(seconds: 4),
+          ),
+        );
+
+        return;
+      }
+
+      debugPrint('✅ 일반 로그인: 서버 인증 확인 완료');
+
+      // 장바구니 복원 시작 회원번호 확보
+      final memberId = await AuthService.captureOrderMemberId();
+
+      if (!mounted) return;
+
+      if (memberId == null) {
+        throw StateError('로그인 회원번호 확인 실패');
+      }
+
+      // 장바구니 복원 시작 JWT 확보
+      final token = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted) return;
+
+      if (token == null) {
+        throw StateError('로그인 인증정보 확인 실패');
+      }
 
       // 현재 로그인한 회원의 장바구니 복원
-      await cartProvider.restoreCart();
-      await AuthService().checkSavedTokenStatus();
+      final restored = await cartProvider.restoreCart();
 
       if (!mounted) return;
 
-      // 로그인 성공 후 FCM 토큰을 서버에 등록
+      // 장바구니 복원 실패 시 메인 화면 이동 차단
+      if (!restored) {
+        debugPrint('⚠️ 일반 로그인: 장바구니 복원 실패');
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              '장바구니를 불러오지 못했어요.\n'
+              '잠시 후 다시 로그인해 주세요.',
+            ),
+            backgroundColor: Color(0xFF80501F),
+            duration: Duration(seconds: 4),
+          ),
+        );
+
+        return;
+      }
+
+      // 장바구니 복원 완료 후 로그인 인증정보 재확인
+      final currentToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted) return;
+
+      if (currentToken == null || currentToken != token) {
+        debugPrint('⚠️ 일반 로그인 복원 중 인증정보 변경');
+
+        cartProvider.clearCartForAccountChange();
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              '로그인 정보가 변경되었어요.\n'
+              '다시 로그인해 주세요.',
+            ),
+            backgroundColor: Color(0xFF80501F),
+            duration: Duration(seconds: 4),
+          ),
+        );
+
+        return;
+      }
+
+      debugPrint('✅ 일반 로그인: 장바구니 복원 완료');
+
+      // 로그인 성공 후 FCM 토큰 등록
       NotificationService.registerToken();
 
       if (!mounted) return;
+
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('젊은할미반찬가게에 오신 것을 환영합니다! ❤️')),
       );
 
-      // 로그인 성공 시 메인 피드 화면으로 깔끔하게 이동
+      // 로그인 및 장바구니 복원 완료 후 메인 화면 이동
       Navigator.pushReplacement(
         context,
         MaterialPageRoute(builder: (context) => const MainFeedScreen()),
       );
-    } else {
+    } catch (error) {
+      debugPrint('⚠️ 일반 로그인 처리 오류: ${error.runtimeType}');
+
       if (!mounted) return;
+
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('로그인에 실패했습니다. 정보를 다시 확인해주세요.')),
+        const SnackBar(
+          content: Text(
+            '로그인 처리 중 문제가 발생했어요.\n'
+            '잠시 후 다시 시도해 주세요.',
+          ),
+          backgroundColor: Color(0xFF80501F),
+          duration: Duration(seconds: 4),
+        ),
       );
+    } finally {
+      // 로그인 성공·실패·예외 발생 시 로딩 상태 해제
+      if (mounted) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 

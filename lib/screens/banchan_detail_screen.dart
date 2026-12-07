@@ -13,6 +13,7 @@ import 'order_list_screen.dart'; // 👈 주문 완료 후 주문내역 이동�
 import '../models/order_model.dart';
 import '../services/order_service.dart';
 import '../services/api_config.dart';
+import '../services/auth_service.dart';
 
 import 'package:halmishop_app/utils/image_url_helper.dart';
 
@@ -483,10 +484,86 @@ class _BanchanDetailScreenState extends State<BanchanDetailScreen> {
                           return;
                         }
 
+                        // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-2-2단계:
+                        // 바로 주문을 시작한 회원번호 확보
+                        final orderMemberId =
+                            await AuthService.captureOrderMemberId();
+
+                        // 비동기 회원번호 조회 이후 화면 상태 확인
+                        if (!mounted) {
+                          return;
+                        }
+
+                        // 로그인 회원번호 확보 실패 시 주문 진행 차단
+                        if (orderMemberId == null) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('로그인 정보를 확인할 수 없어요. 다시 로그인해 주세요.'),
+                              backgroundColor: Color(0xFF80501F),
+                              duration: Duration(seconds: 3),
+                            ),
+                          );
+
+                          return;
+                        }
+
+                        // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-2-3단계:
+                        // 바로 주문 회원과 일치하는 JWT 인증정보 확보
+                        final orderToken = await AuthService.captureOrderToken(
+                          expectedMemberId: orderMemberId,
+                        );
+
+                        // 비동기 인증정보 조회 이후 화면 상태 확인
+                        if (!mounted) {
+                          return;
+                        }
+
+                        // JWT 인증정보 확보 실패 시 바로 주문 차단
+                        if (orderToken == null || orderToken.trim().isEmpty) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                '로그인 인증정보를 확인할 수 없어요. 다시 로그인해 주세요.',
+                              ),
+                              backgroundColor: Color(0xFF80501F),
+                              duration: Duration(seconds: 3),
+                            ),
+                          );
+
+                          return;
+                        }
+
                         // 149-7-44-4-3단계: 마지막 주문 배송정보 불러오기
                         final lastDeliveryInfo = await loadLastDeliveryInfo();
 
                         if (!mounted) return;
+
+                        // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-3단계:
+                        // 배송정보 조회 이후 회원 및 JWT 인증정보 재확인
+                        final currentOrderToken =
+                            await AuthService.captureOrderToken(
+                              expectedMemberId: orderMemberId,
+                            );
+
+                        // 비동기 인증정보 조회 이후 화면 상태 확인
+                        if (!mounted) {
+                          return;
+                        }
+
+                        // 배송정보 조회 중 로그인 인증정보 변경 시 주문 차단
+                        if (currentOrderToken == null ||
+                            currentOrderToken != orderToken) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('로그인 정보가 변경되었어요. 다시 주문해 주세요.'),
+                              backgroundColor: Color(0xFF80501F),
+                              duration: Duration(seconds: 3),
+                            ),
+                          );
+
+                          return;
+                        }
+
                         // 149-7-44-4-4단계: 바로 주문하기 배송정보 자동 입력
                         final TextEditingController addressController =
                             TextEditingController(
@@ -1002,13 +1079,89 @@ class _BanchanDetailScreenState extends State<BanchanDetailScreen> {
                                     ],
                                   );
 
+                                  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-4단계:
+                                  // 실제 바로 주문 요청 직전 회원 및 JWT 재확인
+                                  final finalOrderToken =
+                                      await AuthService.captureOrderToken(
+                                        expectedMemberId: orderMemberId,
+                                      );
+
+                                  // 비동기 인증정보 조회 이후 화면 및 팝업 상태 확인
+                                  if (!mounted || !dialogContext.mounted) {
+                                    return;
+                                  }
+
+                                  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-6단계:
+                                  // 주문 시작 시점과 현재 인증정보가 다르면 주문 차단
+                                  if (finalOrderToken == null ||
+                                      finalOrderToken != orderToken) {
+                                    // 현재 배송정보 입력 팝업만 안전하게 닫기
+                                    if (ModalRoute.of(dialogContext)
+                                            ?.isCurrent ==
+                                        true) {
+                                      Navigator.of(dialogContext).pop();
+                                    }
+
+                                    // 로그인 인증정보 변경 안내
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          '로그인 정보가 변경되었어요. 다시 주문해 주세요.',
+                                        ),
+                                        backgroundColor: Color(0xFF80501F),
+                                        duration: Duration(seconds: 3),
+                                      ),
+                                    );
+
+                                    return;
+                                  }
+
                                   final orderService = OrderService();
+
+                                  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-5단계:
+                                  // 검증된 JWT를 직접 전달하여 바로 주문 요청
+
                                   final bool isSuccess = await orderService
-                                      .createOrder(request);
+                                      .createOrder(
+                                        request,
+                                        orderToken: finalOrderToken,
+                                      );
+
+                                  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-1단계:
+                                  // 주문 응답 이후 회원 및 JWT 인증정보 재확인
+                                  final responseOrderToken =
+                                      await AuthService.captureOrderToken(
+                                        expectedMemberId: orderMemberId,
+                                      );
+
+                                  // 비동기 처리 이후 화면 및 팝업 상태 확인
+                                  if (!mounted || !dialogContext.mounted) {
+                                    return;
+                                  }
+
+                                  // 주문 응답 대기 중 로그인 인증정보 변경 여부 확인
+                                  if (responseOrderToken == null ||
+                                      responseOrderToken != orderToken) {
+                                    debugPrint(
+                                      '⚠️ 바로 주문 응답 처리 중단: 로그인 인증정보 변경',
+                                    );
+
+                                    // 기존 주문 팝업만 안전하게 닫기
+                                    if (ModalRoute.of(dialogContext)
+                                            ?.isCurrent ==
+                                        true) {
+                                      Navigator.of(dialogContext).pop();
+                                    }
+
+                                    return;
+                                  }
 
                                   if (isSuccess) {
                                     try {
                                       await saveLastDeliveryInfo(
+                                        // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-2단계:
+                                        // 바로 주문을 시작한 회원의 저장 공간에 배송정보 저장
+                                        orderMemberId: orderMemberId,
                                         depositor: depositorController.text
                                             .trim(),
                                         recipientName: recipientNameController

@@ -20,6 +20,9 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
     with TickerProviderStateMixin {
   bool _connectionFailed = false;
 
+  // 자동 로그인 중복 실행 보호
+  bool _isCheckingLogin = false;
+
   late final AnimationController _loadingController;
   late final AnimationController _circleController;
 
@@ -49,48 +52,107 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
     super.dispose();
   }
 
+  // 자동 로그인 중복 실행 및 인증·복원 실패 보호
   Future<void> _checkSavedLogin() async {
-    await Future.delayed(const Duration(milliseconds: 3000));
+    if (!mounted || _isCheckingLogin) return;
 
-    if (!mounted) return;
+    _isCheckingLogin = true;
 
-    final authService = AuthService();
-    final hasLogin = await authService.hasSavedLogin();
+    try {
+      setState(() {
+        _connectionFailed = false;
+      });
 
-    if (!mounted) return;
+      await Future.delayed(const Duration(milliseconds: 3000));
 
-    debugPrint('자동 로그인 저장 정보 확인: $hasLogin');
+      if (!mounted) return;
 
-    // 153-8-11-12단계: 저장된 로그인 정보가 없으면 로그인 화면 이동
-    if (!hasLogin) {
-      debugPrint('저장된 로그인 정보 없음: 로그인 화면으로 이동');
+      final authService = AuthService();
+      final hasLogin = await authService.hasSavedLogin();
 
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(builder: (context) => const LoginScreen()),
+      if (!mounted) return;
+
+      debugPrint('자동 로그인 저장 정보 확인: $hasLogin');
+
+      // 저장된 로그인 정보가 없으면 로그인 화면 이동
+      if (!hasLogin) {
+        context.read<CartProvider>().clearCartForAccountChange();
+
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (context) => const LoginScreen()),
+        );
+
+        return;
+      }
+
+      final statusCode = await authService.checkSavedTokenStatus();
+
+      if (!mounted) return;
+
+      debugPrint('자동 로그인 서버 인증 결과: $statusCode');
+
+      // 인증 만료 또는 인증 거부
+      if (statusCode == 401 || statusCode == 403) {
+        debugPrint('자동 로그인 실패: JWT 인증 만료 또는 무효');
+
+        context.read<CartProvider>().clearCartForAccountChange();
+
+        await authService.logout();
+
+        if (!mounted) return;
+
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (context) => const LoginScreen()),
+        );
+
+        return;
+      }
+
+      // 정상 인증이 아닌 경우 재시도 안내
+      if (statusCode != 200) {
+        setState(() {
+          _connectionFailed = true;
+        });
+
+        return;
+      }
+
+      // 장바구니 복원 시작 회원번호 확보
+      final memberId = await AuthService.captureOrderMemberId();
+
+      if (!mounted) return;
+
+      if (memberId == null) {
+        setState(() {
+          _connectionFailed = true;
+        });
+
+        return;
+      }
+
+      // 장바구니 복원 시작 JWT 확보
+      final token = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
       );
 
-      return;
-    }
+      if (!mounted) return;
 
-    final statusCode = await authService.checkSavedTokenStatus();
+      if (token == null) {
+        setState(() {
+          _connectionFailed = true;
+        });
 
-    if (!mounted) return;
+        return;
+      }
 
-    debugPrint('자동 로그인 서버 인증 결과: $statusCode');
-
-    if (statusCode == null || statusCode >= 500) {
-      setState(() {
-        _connectionFailed = true;
-      });
-      return;
-    }
-
-    if (statusCode == 200) {
       final cartProvider = context.read<CartProvider>();
 
+      // 이전 회원의 장바구니 초기화
       cartProvider.clearCartForAccountChange();
 
+      // 현재 회원의 장바구니 복원
       final restored = await cartProvider.restoreCart();
 
       if (!mounted) return;
@@ -105,7 +167,28 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
         return;
       }
 
-      // 150-9-10-31: 푸시 알림 클릭 여부 확인
+      // 장바구니 복원 완료 후 로그인 인증정보 재확인
+      final currentToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted) return;
+
+      if (currentToken == null || currentToken != token) {
+        debugPrint('⚠️ 자동 로그인 복원 중 인증정보 변경');
+
+        cartProvider.clearCartForAccountChange();
+
+        setState(() {
+          _connectionFailed = true;
+        });
+
+        return;
+      }
+
+      debugPrint('✅ 자동 로그인 및 장바구니 복원 완료');
+
+      // 푸시 알림 클릭 여부 확인
       final bool openOrderTab = NotificationService.pendingOpenOrderTab;
 
       debugPrint('🔍 자동 로그인 후 주문내역 이동 여부: $openOrderTab');
@@ -119,28 +202,19 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
           builder: (context) => MainFeedScreen(openOrderTab: openOrderTab),
         ),
       );
-      return;
-    }
-
-    if (statusCode == 401) {
-      debugPrint('자동 로그인 실패: JWT 인증 만료 또는 무효');
-
-      await authService.logout();
+    } catch (error) {
+      debugPrint('⚠️ 자동 로그인 처리 오류: ${error.runtimeType}');
 
       if (!mounted) return;
 
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(builder: (context) => const LoginScreen()),
-      );
-      return;
+      setState(() {
+        _connectionFailed = true;
+      });
+    } finally {
+      _isCheckingLogin = false;
+
+      debugPrint('자동 로그인 실행 잠금 해제');
     }
-
-    debugPrint('자동 로그인 중 예상하지 못한 HTTP 응답: $statusCode');
-
-    setState(() {
-      _connectionFailed = true;
-    });
   }
 
   @override
@@ -154,13 +228,14 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
                 children: [
                   const Icon(Icons.wifi_off, size: 48, color: Colors.grey),
                   const SizedBox(height: 16),
-                  const Text('서버에 연결할 수 없습니다.', style: TextStyle(fontSize: 16)),
+                  const Text(
+                    '로그인 정보를 불러오지 못했어요.\n잠시 후 다시 시도해 주세요.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 16),
+                  ),
                   const SizedBox(height: 20),
                   ElevatedButton(
                     onPressed: () {
-                      setState(() {
-                        _connectionFailed = false;
-                      });
                       _checkSavedLogin();
                     },
                     child: const Text('다시 시도'),

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -7,62 +8,217 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/order_model.dart';
 import 'api_config.dart';
 
+// 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-1단계:
+// 실제 주문 요청 및 접수 결과 상태 정의
+enum OrderSubmissionStatus {
+  // 주문 요청 이전 기본 상태
+  idle,
+
+  // 주문 처리 진행 중
+  processing,
+
+  // 정상 주문 접수 확인
+  success,
+
+  // 서버에서 주문 접수 거절
+  rejected,
+
+  // 실제 주문 요청 이전 오류
+  notSent,
+
+  // 주문 접수 여부 확인 불가
+  unknown,
+}
+
 class OrderService {
   String get baseUrl => '${ApiConfig.baseUrl}/api/orders';
+
   // 149-7-41-10단계: 마지막 주문 실패 메시지
   String? lastOrderError;
 
-  Future<Map<String, String>> _headers() async {
-    final prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString('jwt_token');
-    if (token == null || token.isEmpty) {
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-2단계:
+  // 실제 주문 요청 및 접수 결과 상태 관리
+  OrderSubmissionStatus _submissionStatus = OrderSubmissionStatus.idle;
+
+  // 현재 주문 처리 상태 조회
+  OrderSubmissionStatus get submissionStatus => _submissionStatus;
+
+  // 실제 주문 처리 진행 여부
+  bool get isSubmittingOrder =>
+      _submissionStatus == OrderSubmissionStatus.processing;
+
+  // 정상 주문 접수 확인 여부
+  bool get isOrderSubmissionSuccessful =>
+      _submissionStatus == OrderSubmissionStatus.success;
+
+  // 주문 접수 결과 불확실 여부
+  bool get isOrderSubmissionUnknown =>
+      _submissionStatus == OrderSubmissionStatus.unknown;
+
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-3단계:
+  // 주문 시작 시 확보한 JWT를 우선 사용
+  Future<Map<String, String>> _headers({String? orderToken}) async {
+    String? token = orderToken;
+
+    // 기존 호출부 호환을 위한 임시 JWT 조회
+    // CartProvider 연동 완료 후 제거 예정
+    if (token == null) {
+      final prefs = await SharedPreferences.getInstance();
+      token = prefs.getString('jwt_token');
+    }
+
+    // 인증정보 누락 및 빈 토큰 보호
+    if (token == null || token.trim().isEmpty) {
       throw StateError('로그인이 필요합니다. 다시 로그인해 주세요.');
     }
+
     return {
       'Content-Type': 'application/json; charset=UTF-8',
       'Authorization': 'Bearer $token',
     };
   }
 
-  Future<bool> createOrder(OrderRequest request) async {
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-2단계:
+  // 주문 회원과 일치하는 JWT를 외부에서 전달받도록 확장
+  Future<bool> createOrder(OrderRequest request, {String? orderToken}) async {
+    // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-3단계:
+    // 동일 OrderService의 중복 주문 요청 차단
+    if (isSubmittingOrder) {
+      debugPrint('⚠️ 이미 주문 요청이 진행 중입니다.');
+      return false;
+    }
+
     // 이전 주문의 오류 메시지 초기화
     lastOrderError = null;
 
+    // 주문 처리 시작 상태 기록
+    _submissionStatus = OrderSubmissionStatus.processing;
+
+    // 실제 주문 요청에 사용할 데이터
+    late final Uri requestUri;
+    late final Map<String, String> requestHeaders;
+    late final String requestBody;
+
+    // 실제 HTTP 요청 이전 준비 과정 보호
+
+    try {
+      requestUri = Uri.parse(baseUrl);
+
+      // 주문 시작 시 확보한 JWT 전달
+      requestHeaders = await _headers(orderToken: orderToken);
+
+      requestBody = jsonEncode(request.toJson());
+    } catch (error) {
+      _submissionStatus = OrderSubmissionStatus.notSent;
+
+      debugPrint('⚠️ 주문 요청 준비 실패: ${error.runtimeType}');
+
+      lastOrderError =
+          '주문 요청을 준비하지 못했습니다. '
+          '로그인 상태를 확인한 후 다시 시도해 주세요.';
+
+      return false;
+    }
+
+    // 실제 주문 API 요청
     try {
       final response = await http
-          .post(
-            Uri.parse(baseUrl),
-            headers: await _headers(),
-            body: jsonEncode(request.toJson()),
-          )
+          .post(requestUri, headers: requestHeaders, body: requestBody)
           .timeout(const Duration(seconds: 20));
 
-      final responseBody = utf8.decode(response.bodyBytes);
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-2단계:
+      // 응답 본문 처리 이전 정상 주문 접수 여부 확인
+      final statusCode = response.statusCode;
 
-      debugPrint('주문 응답 ${response.statusCode}: $responseBody');
+      debugPrint('주문 응답 HTTP 상태 코드: $statusCode');
 
       // 정상 주문 접수
-      if (response.statusCode == 201 || response.statusCode == 200) {
+      if (statusCode == 201 || statusCode == 200) {
+        _submissionStatus = OrderSubmissionStatus.success;
+
+        lastOrderError = null;
+
+        debugPrint('✅ 정상 주문 접수 확인: HTTP $statusCode');
+
         return true;
       }
 
-      // 서버에서 전달한 오류 메시지 확인
-      try {
-        final data = jsonDecode(responseBody);
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-3단계:
+      // 서버에서 명확하게 주문을 거절한 응답 구분
+      if (statusCode == 400 || statusCode == 401 || statusCode == 403) {
+        _submissionStatus = OrderSubmissionStatus.rejected;
 
-        if (data is Map && data['message'] != null) {
-          lastOrderError = data['message'].toString();
+        // 서버에서 전달한 오류 메시지 확인
+        try {
+          final responseBody = utf8.decode(response.bodyBytes);
+
+          final data = jsonDecode(responseBody);
+
+          if (data is Map && data['message'] is String) {
+            final message = (data['message'] as String).trim();
+
+            if (message.isNotEmpty) {
+              lastOrderError = message;
+            }
+          }
+        } catch (_) {
+          // 응답 본문 처리 실패 시 기본 안내 메시지 사용
         }
-      } catch (_) {
-        // JSON 형식이 아닌 응답은 기본 안내 메시지 사용
+
+        // HTTP 상태 코드별 기본 오류 안내
+        if (statusCode == 400) {
+          lastOrderError ??= '주문 정보를 다시 확인해 주세요.';
+        } else if (statusCode == 401) {
+          lastOrderError ??= '로그인이 필요합니다. 다시 로그인해 주세요.';
+        } else if (statusCode == 403) {
+          lastOrderError ??= '주문 요청 권한이 없습니다.';
+        }
+
+        debugPrint('주문 접수 거절 확인: HTTP $statusCode');
+
+        return false;
       }
 
-      lastOrderError ??= '주문 처리 중 문제가 발생했습니다.';
+      // 명확한 주문 거절로 판단할 수 없는 응답
+      _submissionStatus = OrderSubmissionStatus.unknown;
+
+      lastOrderError =
+          '주문 접수 여부를 확인하지 못했습니다. '
+          '다시 주문하기 전에 주문내역을 확인해 주세요.';
+
+      debugPrint('⚠️ 주문 접수 결과 불확실: HTTP $statusCode');
+
+      return false;
+    } on TimeoutException {
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-4단계:
+      // 주문 응답 시간 초과 및 접수 결과 불확실 상태 보호
+      _submissionStatus = OrderSubmissionStatus.unknown;
+
+      debugPrint('⚠️ 주문 응답 시간 초과: 20초');
+
+      lastOrderError =
+          '주문 응답이 지연되고 있어요. '
+          '이미 주문이 접수되었을 수 있으니 '
+          '다시 주문하기 전에 주문내역을 확인해 주세요.';
+
       return false;
     } catch (e) {
-      debugPrint('주문 요청 오류: $e');
-      lastOrderError = '서버 연결에 실패했습니다. 잠시 후 다시 시도해 주세요.';
+      // 실제 주문 요청 이후 통신 및 기타 예외 보호
+      _submissionStatus = OrderSubmissionStatus.unknown;
+
+      debugPrint('⚠️ 주문 요청 결과 확인 실패: ${e.runtimeType}');
+
+      lastOrderError =
+          '주문 접수 여부를 확인하지 못했습니다. '
+          '다시 주문하기 전에 주문내역을 확인해 주세요.';
+
       return false;
+    } finally {
+      // 주문 결과 상태가 확정되지 않은 경우
+      // 처리 중 상태가 계속 유지되지 않도록 보호
+      if (_submissionStatus == OrderSubmissionStatus.processing) {
+        _submissionStatus = OrderSubmissionStatus.unknown;
+      }
     }
   }
 }

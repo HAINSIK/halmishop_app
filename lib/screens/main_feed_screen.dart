@@ -1208,7 +1208,20 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                             Navigator.pop(dialogContext);
 
                             try {
-                              await cartProvider.waitForCartSave();
+                              // 로그아웃 대상 회원번호 확보
+                              final memberId =
+                                  await AuthService.captureOrderMemberId();
+
+                              if (!context.mounted) return;
+
+                              if (memberId == null) {
+                                throw StateError('로그아웃 회원번호 확인 실패');
+                              }
+
+                              // 로그아웃 대상 회원의 장바구니 저장 완료 확인
+                              await cartProvider.waitForCartSave(
+                                storageKey: 'cart_member_$memberId',
+                              );
                             } catch (e) {
                               if (!context.mounted) return;
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -7,6 +8,7 @@ import 'models/banchan_model.dart';
 import 'models/order_model.dart';
 import 'services/banchan_service.dart';
 import 'services/order_service.dart';
+import 'services/auth_service.dart';
 
 class CartItem {
   final Banchan banchan;
@@ -60,6 +62,26 @@ class CartRefreshResult {
 class CartProvider with ChangeNotifier {
   final List<CartItem> _items = [];
   final OrderService _orderService = OrderService();
+
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-4-1단계:
+  // 실제 주문 처리 중 중복 요청 및 장바구니 변경 보호
+  bool _isPlacingOrder = false;
+
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-1단계:
+  // 진행 중인 실제 주문의 종료를 기다리기 위한 객체
+  Completer<void>? _orderCompletion;
+
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-5-1단계:
+  // 장바구니 복원 중복 실행 및 다른 작업과의 충돌 보호
+  bool _isRestoringCart = false;
+
+  // 진행 중인 장바구니 복원 종료 대기 객체
+  Completer<void>? _restoreCompletion;
+
+  bool get isRestoringCart => _isRestoringCart;
+
+  // 현재 실제 주문 처리 진행 여부
+  bool get isPlacingOrder => _isPlacingOrder;
 
   // 153-12-7-13-9-6-3-2단계:
   // 장바구니 최신 상품 정보 갱신 상태
@@ -120,15 +142,27 @@ class CartProvider with ChangeNotifier {
   // 로그인 계정 변경 시 이전 조회 결과 반영 방지
   int _cartSessionVersion = 0;
 
+  // 현재 장바구니를 복원한 회원의 저장 공간
+  String? _activeCartStorageKey;
+
   bool get isRefreshingCart => _isRefreshingCart;
 
   String? get cartRefreshError => _cartRefreshError;
 
   // 153-12-7-13-9-6-3-4-2단계:
   // 상품 정보 갱신 중 장바구니 변경 차단
-  bool get canModifyCart => !_isRefreshingCart;
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-4-2단계:
+  // 실제 주문 처리 중에도 장바구니 변경 차단
+  bool get canModifyCart =>
+      _activeCartStorageKey != null &&
+      !_isRefreshingCart &&
+      !_isPlacingOrder &&
+      !_isRestoringCart;
 
   Future<void> _pendingCartSave = Future.value();
+
+  // 장바구니 저장 실패 시 회원별 재시도 데이터 보관
+  final Map<String, String> _failedCartSaves = {};
 
   Future<String?> _cartStorageKey() async {
     final prefs = await SharedPreferences.getInstance();
@@ -140,6 +174,32 @@ class CartProvider with ChangeNotifier {
     }
 
     return 'cart_member_$memberId';
+  }
+
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-4-3단계:
+  // 실제 주문 요청 회원 및 로그인 세션 일치 여부 확인
+  Future<bool> _isOrderSessionCurrent({
+    required int sessionVersion,
+    required String storageKey,
+  }) async {
+    // 로그인 세션이 이미 변경된 경우
+    if (_cartSessionVersion != sessionVersion) {
+      return false;
+    }
+
+    try {
+      // 현재 로그인 회원의 장바구니 저장 공간 확인
+      final currentKey = await _cartStorageKey();
+
+      // 회원 정보 조회 도중 세션 변경 여부도 함께 확인
+      return _cartSessionVersion == sessionVersion &&
+          currentKey == storageKey &&
+          _activeCartStorageKey == storageKey;
+    } catch (error) {
+      debugPrint('⚠️ 주문 회원 정보 확인 실패: ${error.runtimeType}');
+
+      return false;
+    }
   }
 
   // 153-12-7-13-9-6-3-4-1단계:
@@ -154,33 +214,47 @@ class CartProvider with ChangeNotifier {
 
     final encodedData = jsonEncode(cartData);
 
-    // 이미 확인된 회원 저장 공간이 있으면 사용
-    final Future<String?> keyFuture = storageKey != null
-        ? Future<String?>.value(storageKey)
-        : _cartStorageKey();
-
+    // 저장 요청 시점의 회원 저장 공간 고정
+    final key = storageKey ?? _activeCartStorageKey;
     // 기존 저장 요청과 순차적으로 처리
     final saveTask = _pendingCartSave
         .catchError((Object error) {
           debugPrint('이전 장바구니 저장 오류: $error');
         })
         .then((_) async {
-          final key = await keyFuture;
-
-          if (key == null || key.isEmpty) {
+          // 저장 요청 시점에 확보한 회원 저장 공간 검증
+          if (key == null ||
+              !RegExp(r'^cart_member_[1-9][0-9]*$').hasMatch(key)) {
             throw StateError('장바구니 회원 저장 공간을 확인할 수 없습니다.');
           }
 
-          final prefs = await SharedPreferences.getInstance();
+          try {
+            final prefs = await SharedPreferences.getInstance();
 
-          final saved = await prefs.setString(key, encodedData);
+            final saved = await prefs.setString(key, encodedData);
 
-          // 실제 저장 결과 확인
-          if (!saved) {
-            throw StateError('장바구니 저장에 실패했습니다.');
+            // 실제 저장 결과 확인
+            if (!saved) {
+              throw StateError('장바구니 저장에 실패했습니다.');
+            }
+
+            // 정상 저장된 회원의 이전 실패 데이터 제거
+            _failedCartSaves.remove(key);
+
+            debugPrint('장바구니 저장 성공: ${cartData.length}개 품목');
+          } catch (error) {
+            // 저장 실패 시 해당 회원의 최신 저장 요청 데이터 보관
+            _failedCartSaves[key] = encodedData;
+
+            debugPrint(
+              '⚠️ 장바구니 저장 실패 데이터 보관: '
+              '${cartData.length}개 품목, '
+              '오류 유형: ${error.runtimeType}',
+            );
+
+            // 기존 호출부에도 저장 실패 전달
+            rethrow;
           }
-
-          debugPrint('장바구니 저장 성공: ${cartData.length}개 품목');
         });
 
     _pendingCartSave = saveTask;
@@ -193,12 +267,61 @@ class CartProvider with ChangeNotifier {
     return saveTask;
   }
 
-  Future<void> waitForCartSave() async {
+  // 지정된 회원의 장바구니 저장 실패 데이터 재시도
+  Future<void> _retryFailedCartSaves(String storageKey) async {
+    final encodedData = _failedCartSaves[storageKey];
+
+    // 해당 회원의 실패 데이터가 없으면 재시도 생략
+    if (encodedData == null) return;
+
     try {
-      await _pendingCartSave;
-      debugPrint('장바구니 저장 작업 완료');
-    } catch (e) {
-      debugPrint('장바구니 저장 대기 중 오류: $e');
+      final prefs = await SharedPreferences.getInstance();
+
+      final saved = await prefs.setString(storageKey, encodedData);
+
+      if (!saved) {
+        throw StateError('장바구니 재저장 실패');
+      }
+
+      // 정상 저장된 실패 데이터만 제거
+      if (_failedCartSaves[storageKey] == encodedData) {
+        _failedCartSaves.remove(storageKey);
+      }
+
+      debugPrint('✅ 해당 회원의 장바구니 재저장 성공');
+    } catch (error) {
+      debugPrint('⚠️ 장바구니 재저장 실패: ${error.runtimeType}');
+
+      rethrow;
+    }
+  }
+
+  // 지정된 회원의 장바구니 저장 완료 및 재시도 보호
+  Future<void> waitForCartSave({required String storageKey}) async {
+    final retryTask = _pendingCartSave
+        .catchError((Object error) {
+          debugPrint('⚠️ 이전 장바구니 저장 오류: ${error.runtimeType}');
+
+          // 회원별로 복구할 수 없는 저장 오류는 그대로 전달
+          if (_failedCartSaves.isEmpty) {
+            throw error;
+          }
+        })
+        .then((_) async {
+          // 현재 작업 대상 회원의 실패 데이터만 재시도
+          await _retryFailedCartSaves(storageKey);
+        });
+
+    // 기존 순차 저장 구조 유지
+    _pendingCartSave = retryTask;
+
+    try {
+      await retryTask;
+
+      debugPrint('✅ 해당 회원의 장바구니 저장 작업 완료');
+    } catch (error) {
+      debugPrint('⚠️ 장바구니 저장 대기 중 오류: ${error.runtimeType}');
+
       rethrow;
     }
   }
@@ -253,20 +376,103 @@ class CartProvider with ChangeNotifier {
     }
   }
 
+  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-1단계:
+  // 진행 중인 실제 주문이 종료될 때까지 대기
+  Future<void> _waitForOrderCompletion() async {
+    while (_isPlacingOrder) {
+      final completion = _orderCompletion;
+
+      if (completion == null) {
+        throw StateError('주문 종료 대기 정보를 확인할 수 없습니다.');
+      }
+
+      await completion.future;
+    }
+  }
+
   // 153-12-7-13-9-6-3-5단계:
   // 로그인 복원 및 숨김·삭제 상품 영구 제거
+
   Future<bool> restoreCart() async {
+    // 복원을 요청한 시점의 로그인 세션 확보
     final sessionVersion = _cartSessionVersion;
 
+    // 이전 장바구니 복원이 진행 중이면 종료까지 대기
+    while (_isRestoringCart) {
+      final completion = _restoreCompletion;
+
+      if (completion == null) {
+        debugPrint('⚠️ 장바구니 복원 종료 대기 정보 누락');
+        return false;
+      }
+
+      debugPrint('장바구니 복원 대기: 이전 복원 작업 진행 중');
+
+      await completion.future;
+
+      // 대기 중 로그인 세션 변경 확인
+      if (_cartSessionVersion != sessionVersion) {
+        debugPrint('장바구니 복원 취소: 대기 중 로그인 세션 변경');
+        return false;
+      }
+    }
+
+    // 상품 정보 갱신 중에는 복원 보류
+    if (_isRefreshingCart) {
+      debugPrint('장바구니 복원 보류: 상품 정보 갱신 중');
+      return false;
+    }
+
+    // 복원 시작 전 로그인 세션 최종 확인
+    if (_cartSessionVersion != sessionVersion) {
+      return false;
+    }
+
+    // 현재 복원 작업의 종료 대기 객체 생성
+    final restoreCompletion = Completer<void>();
+
+    _restoreCompletion = restoreCompletion;
+
+    // 장바구니 복원 잠금 활성화
+    _isRestoringCart = true;
+
     try {
+      notifyListeners();
+
       final key = await _cartStorageKey();
 
       if (key == null || _cartSessionVersion != sessionVersion) {
         return false;
       }
 
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-3단계:
+      // 진행 중인 실제 주문이 종료될 때까지 장바구니 복원 대기
+      if (_isPlacingOrder) {
+        debugPrint('장바구니 복원 대기: 실제 주문 처리 중');
+
+        await _waitForOrderCompletion();
+      }
+
+      // 주문 종료 대기 중 로그인 계정 및 세션 변경 확인
+      final keyAfterOrder = await _cartStorageKey();
+
+      if (keyAfterOrder != key || _cartSessionVersion != sessionVersion) {
+        debugPrint('장바구니 복원 취소: 주문 대기 중 로그인 계정 변경');
+
+        return false;
+      }
+
       // 이전 장바구니 저장 작업 완료 후 복원
-      await waitForCartSave();
+      await waitForCartSave(storageKey: key);
+
+      // 저장 작업 대기 중 로그인 계정 및 세션 변경 확인
+      final keyAfterPendingSave = await _cartStorageKey();
+
+      if (keyAfterPendingSave != key || _cartSessionVersion != sessionVersion) {
+        debugPrint('장바구니 복원 취소: 저장 대기 중 로그인 계정 변경');
+
+        return false;
+      }
 
       final savedItems = await _loadSavedCart(key);
 
@@ -292,8 +498,10 @@ class CartProvider with ChangeNotifier {
 
         _removedItemsDuringRestore = 0;
 
-        notifyListeners();
+        // 복원에 성공한 회원의 저장 공간 연결
+        _activeCartStorageKey = key;
 
+        notifyListeners();
         debugPrint('장바구니 복원 완료: 0개 품목 - 상품 조회 생략');
 
         return true;
@@ -373,6 +581,9 @@ class CartProvider with ChangeNotifier {
 
       _removedItemsDuringRestore = removedCount;
 
+      // 복원에 성공한 회원의 저장 공간 연결
+      _activeCartStorageKey = key;
+
       notifyListeners();
 
       debugPrint(
@@ -386,6 +597,23 @@ class CartProvider with ChangeNotifier {
       debugPrint('장바구니 복원 중 오류: $e');
 
       return false;
+    } finally {
+      // 성공·실패·계정 변경 여부와 관계없이 복원 잠금 해제
+      _isRestoringCart = false;
+
+      // 종료된 복원 작업의 대기 객체 정리
+      if (identical(_restoreCompletion, restoreCompletion)) {
+        _restoreCompletion = null;
+      }
+
+      // 이전 복원 종료를 기다리는 작업에 완료 신호 전달
+      if (!restoreCompletion.isCompleted) {
+        restoreCompletion.complete();
+      }
+
+      notifyListeners();
+
+      debugPrint('장바구니 복원 잠금 해제');
     }
   }
 
@@ -463,7 +691,28 @@ class CartProvider with ChangeNotifier {
 
   // 153-12-7-13-9-6-3-3단계:
   // 장바구니 최신 상품 정보 갱신 및 중복 요청 보호
+
   Future<CartRefreshResult> refreshCartProducts() async {
+    // 장바구니 복원 중 상품 정보 갱신 차단
+    if (_isRestoringCart) {
+      debugPrint('장바구니 상품 갱신 보류: 장바구니 복원 중');
+
+      return const CartRefreshResult(
+        success: false,
+        errorMessage: '장바구니를 불러오고 있어요.',
+      );
+    }
+    // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-4-2단계:
+    // 실제 주문 처리 중 장바구니 상품 갱신 차단
+    if (_isPlacingOrder) {
+      debugPrint('장바구니 상품 갱신 보류: 실제 주문 처리 중');
+
+      return const CartRefreshResult(
+        success: false,
+        errorMessage: '현재 주문을 처리하고 있어요.',
+      );
+    }
+
     // 이미 진행 중인 갱신 요청 재사용
     final activeRequest = _activeCartRefresh;
 
@@ -519,7 +768,10 @@ class CartProvider with ChangeNotifier {
     try {
       final key = await _cartStorageKey();
 
-      if (key == null || _cartSessionVersion != sessionVersion) {
+      // 현재 로그인 회원과 장바구니 복원 회원 일치 확인
+      if (key == null ||
+          key != _activeCartStorageKey ||
+          _cartSessionVersion != sessionVersion) {
         return accountChangedResult;
       }
 
@@ -671,7 +923,18 @@ class CartProvider with ChangeNotifier {
 
   // 153-12-7-13-9-6-4-5단계:
   // 장바구니 주문 차단 사유 통합 관리
+
   String? get cartOrderBlockReason {
+    // 장바구니 복원 중 신규 주문 차단
+    if (_isRestoringCart) {
+      return '장바구니를 불러오고 있어요.';
+    }
+    // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-4-2단계:
+    // 실제 주문 처리 중 추가 주문 차단
+    if (_isPlacingOrder) {
+      return '현재 주문을 처리하고 있어요.';
+    }
+
     // 상품 정보 갱신 중
     if (_isRefreshingCart) {
       return '반찬 정보를 확인하고 있어요.';
@@ -718,6 +981,13 @@ class CartProvider with ChangeNotifier {
   // 로그인 계정 변경 시 장바구니 갱신 상태 초기화
   void clearCartForAccountChange() {
     _cartSessionVersion++;
+
+    // 이전 회원의 장바구니 저장 공간 연결 해제
+    _activeCartStorageKey = null;
+
+    // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-4-5단계:
+    // 계정이 변경되어도 진행 중인 실제 주문 잠금은 유지
+    // _isPlacingOrder는 기존 주문 함수의 finally에서 해제
 
     _activeCartRefresh = null;
     _isRefreshingCart = false;
@@ -769,9 +1039,11 @@ class CartProvider with ChangeNotifier {
     // 현재 수량 기준 가격 변경 안내 갱신
     _syncPendingPriceChanges();
 
-    notifyListeners();
-
+    // 회원별 장바구니 저장 요청 먼저 등록
     _saveCart();
+
+    // 저장 요청 등록 후 화면 갱신
+    notifyListeners();
   }
 
   // 153-12-7-13-9-6-4-3단계:
@@ -798,9 +1070,11 @@ class CartProvider with ChangeNotifier {
     // 현재 수량 기준 가격 변경 안내 갱신
     _syncPendingPriceChanges();
 
-    notifyListeners();
-
+    // 회원별 장바구니 저장 요청 먼저 등록
     _saveCart();
+
+    // 저장 요청 등록 후 화면 갱신
+    notifyListeners();
   }
 
   // 153-12-7-13-9-6-4-4단계:
@@ -819,9 +1093,11 @@ class CartProvider with ChangeNotifier {
     // 현재 장바구니 기준 가격 변경 안내 정리
     _syncPendingPriceChanges();
 
-    notifyListeners();
-
+    // 회원별 장바구니 저장 요청 먼저 등록
     _saveCart();
+
+    // 저장 요청 등록 후 화면 갱신
+    notifyListeners();
   }
 
   // 149-7-41-11-6단계: 판매중지 상품 일괄 삭제
@@ -836,9 +1112,14 @@ class CartProvider with ChangeNotifier {
     // 삭제된 상품의 가격 변경 안내 정리
     _syncPendingPriceChanges();
 
+    // 저장 대상 회원 및 장바구니 데이터 먼저 확보
+    final saveTask = _saveCart();
+
+    // 화면 갱신
     notifyListeners();
 
-    await _saveCart();
+    // 실제 저장 완료 확인
+    await saveTask;
   }
 
   int get totalPrice =>
@@ -846,12 +1127,18 @@ class CartProvider with ChangeNotifier {
 
   // 149-7-41-10단계: 장바구니 주문 실패 메시지 전달
   String? get lastOrderError => _orderService.lastOrderError;
+
   Future<bool> placeOrderFromCartWithDetails({
     required String address,
     required String depositor,
     required String recipientName,
     required String recipientPhone,
     String orderMemo = '',
+
+    // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-5-1단계:
+    // CartScreen에서 확보한 주문 회원번호 및 JWT 전달
+    required String expectedMemberId,
+    required String expectedOrderToken,
   }) async {
     // 153-12-7-13-9-6-4-5단계:
     // 공통 주문 가능 여부 확인
@@ -863,26 +1150,208 @@ class CartProvider with ChangeNotifier {
       return false;
     }
 
-    final request = OrderRequest(
-      deliveryAddress: address.trim(),
-      depositorName: depositor.trim(),
-      recipientName: recipientName.trim(),
-      recipientPhone: recipientPhone.trim(),
-      orderMemo: orderMemo.trim(),
-      items: _items
-          .map(
-            (item) =>
-                OrderItemRequest(id: item.banchan.id, quantity: item.quantity),
-          )
-          .toList(),
-    );
-    final success = await _orderService.createOrder(request);
-    if (success) {
-      _items.clear();
+    // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-4-4단계:
+    // 주문 시작 시점의 로그인 세션 확보
+    final sessionVersion = _cartSessionVersion;
+
+    // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-2단계:
+    // 실제 주문 종료 대기 객체 생성
+    final orderCompletion = Completer<void>();
+
+    _orderCompletion = orderCompletion;
+
+    // 실제 주문 처리 잠금 활성화
+    _isPlacingOrder = true;
+
+    try {
       notifyListeners();
 
-      await _saveCart();
+      // 현재 주문 회원의 장바구니 저장 공간 확보
+      final storageKey = await _cartStorageKey();
+
+      // 로그인 회원과 장바구니 복원 회원 일치 확인
+      if (storageKey == null ||
+          storageKey != _activeCartStorageKey ||
+          _cartSessionVersion != sessionVersion) {
+        debugPrint('⚠️ 주문 요청 차단: 장바구니 회원 정보 불일치');
+
+        return false;
+      }
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-4-3단계:
+      // 주문 시작 회원번호 확보
+      const storageKeyPrefix = 'cart_member_';
+
+      // 회원별 장바구니 저장 공간 형식 확인
+      if (!storageKey.startsWith(storageKeyPrefix)) {
+        debugPrint('⚠️ 주문 요청 차단: 회원 저장 공간 형식 오류');
+
+        return false;
+      }
+
+      // 주문을 시작한 회원번호 추출
+      final orderMemberId = storageKey.substring(storageKeyPrefix.length);
+
+      // 정상 회원번호 형식 확인
+      if (!RegExp(r'^[1-9][0-9]*$').hasMatch(orderMemberId)) {
+        debugPrint('⚠️ 주문 요청 차단: 회원번호 형식 오류');
+        return false;
+      }
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-5-2단계:
+      // CartScreen과 CartProvider의 주문 회원번호 일치 여부 확인
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-5-6-3단계:
+      // 주문 화면과 CartProvider의 회원번호 필수 일치 검증
+      if (expectedMemberId != orderMemberId) {
+        debugPrint('⚠️ 주문 요청 차단: 주문 화면과 장바구니 회원 불일치');
+
+        return false;
+      }
+
+      // 기존 장바구니 저장 작업 완료 확인
+      await waitForCartSave(storageKey: storageKey);
+
+      // 주문 요청 이전 회원 및 세션 재확인
+      final isCurrentSession = await _isOrderSessionCurrent(
+        sessionVersion: sessionVersion,
+        storageKey: storageKey,
+      );
+
+      if (!isCurrentSession || _cartSessionVersion != sessionVersion) {
+        debugPrint('⚠️ 주문 요청 차단: 로그인 정보 변경');
+
+        return false;
+      }
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-4-4단계:
+      // 주문 회원과 일치하는 JWT 인증정보 확보
+      final orderToken = await AuthService.captureOrderToken(
+        expectedMemberId: orderMemberId,
+      );
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-4-5단계:
+      // 주문 인증정보 확보 실패 시 실제 주문 요청 차단
+      if (orderToken == null || orderToken.trim().isEmpty) {
+        debugPrint('⚠️ 주문 요청 차단: 주문 회원 인증정보 확인 실패');
+
+        return false;
+      }
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-5-3단계:
+      // CartScreen과 CartProvider의 주문 JWT 일치 여부 확인
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-5-6-4단계:
+      // 주문 화면과 CartProvider의 JWT 필수 일치 검증
+      if (expectedOrderToken != orderToken) {
+        debugPrint('⚠️ 주문 요청 차단: 주문 화면과 장바구니 JWT 불일치');
+
+        return false;
+      }
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-5단계:
+      // 주문 요청 직전 회원 및 JWT 인증정보 재확인
+      final currentOrderToken = await AuthService.captureOrderToken(
+        expectedMemberId: orderMemberId,
+      );
+
+      // 주문 시작 이후 로그인 세션 및 JWT 변경 여부 확인
+      if (_cartSessionVersion != sessionVersion ||
+          currentOrderToken == null ||
+          currentOrderToken != orderToken) {
+        debugPrint('⚠️ 주문 요청 차단: 주문 준비 중 로그인 인증정보 변경');
+
+        return false;
+      }
+
+      // 실제 주문 요청 데이터 생성
+      final request = OrderRequest(
+        deliveryAddress: address.trim(),
+        depositorName: depositor.trim(),
+        recipientName: recipientName.trim(),
+        recipientPhone: recipientPhone.trim(),
+        orderMemo: orderMemo.trim(),
+        items: _items
+            .map(
+              (item) => OrderItemRequest(
+                id: item.banchan.id,
+                quantity: item.quantity,
+              ),
+            )
+            .toList(),
+      );
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-6단계:
+      // 주문 회원과 일치하는 JWT를 직접 전달하여 주문 요청
+      final success = await _orderService.createOrder(
+        request,
+        orderToken: orderToken,
+      );
+
+      if (success) {
+        // 주문 응답 대기 중 로그인 정보 변경 여부 확인
+        final isCurrentSessionAfterOrder = await _isOrderSessionCurrent(
+          sessionVersion: sessionVersion,
+          storageKey: storageKey,
+        );
+
+        // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-1단계:
+        // 정상 주문 응답 이후 주문 회원 및 JWT 인증정보 재확인
+        final responseOrderToken = await AuthService.captureOrderToken(
+          expectedMemberId: orderMemberId,
+        );
+
+        // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-4단계:
+        // 주문 요청 당시 회원, 세션 및 JWT 일치 여부 확인
+        final canApplyOrderToCurrentCart =
+            isCurrentSessionAfterOrder &&
+            _cartSessionVersion == sessionVersion &&
+            responseOrderToken != null &&
+            responseOrderToken == orderToken;
+
+        // 동일 회원 및 로그인 세션일 때만 현재 장바구니 정리
+        if (canApplyOrderToCurrentCart) {
+          _items.clear();
+
+          notifyListeners();
+
+          debugPrint('정상 주문 접수: 현재 장바구니 정리 완료');
+        } else {
+          debugPrint(
+            '⚠️ 주문 접수 성공: 로그인 인증정보 변경으로 '
+            '현재 장바구니 반영 생략',
+          );
+        }
+
+        // 로그인 계정 변경 여부와 관계없이
+        // 실제 주문을 요청한 회원의 저장 공간에만 반영
+        await _saveCart(
+          storageKey: storageKey,
+          itemsToSave: const <CartItem>[],
+        );
+
+        debugPrint('정상 주문 접수: 주문 회원의 장바구니 저장 정리 완료');
+      }
+
+      return success;
+    } finally {
+      // 실제 주문 처리 종료 및 잠금 해제
+      _isPlacingOrder = false;
+
+      // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-2단계:
+      // 종료된 주문의 대기 객체 정리
+      if (identical(_orderCompletion, orderCompletion)) {
+        _orderCompletion = null;
+      }
+
+      // 주문 종료를 기다리는 작업에 완료 신호 전달
+      if (!orderCompletion.isCompleted) {
+        orderCompletion.complete();
+      }
+
+      notifyListeners();
+
+      debugPrint('실제 주문 처리 잠금 해제');
     }
-    return success;
   }
 }
