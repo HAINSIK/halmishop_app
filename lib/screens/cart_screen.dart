@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 // lib/screens/cart_screen.dart 전체 교체
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -6,8 +8,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../cart_provider.dart';
 import '../utils/image_url_helper.dart';
 import '../services/auth_service.dart';
+import '../models/delivery_address_model.dart';
+import '../models/order_model.dart';
+import '../widgets/delivery_address_fields.dart';
 
-// 149-7-43-4단계: 회원별 마지막 배송정보 불러오기
+// 회원별 마지막 배송정보 불러오기
 Future<Map<String, String>> loadLastDeliveryInfo() async {
   final prefs = await SharedPreferences.getInstance();
   final memberId = prefs.getString('member_id');
@@ -18,29 +23,57 @@ Future<Map<String, String>> loadLastDeliveryInfo() async {
 
   final key = 'delivery_info_member_$memberId';
 
+  // 신규 배송정보 JSON 조회
+  final savedJson = prefs.getString('${key}_json');
+
+  if (savedJson != null && savedJson.isNotEmpty) {
+    try {
+      final decoded = jsonDecode(savedJson);
+
+      if (decoded is Map<String, dynamic>) {
+        return {
+          'depositor': (decoded['depositor'] ?? '').toString(),
+          'recipientName': (decoded['recipientName'] ?? '').toString(),
+          'recipientPhone': (decoded['recipientPhone'] ?? '').toString(),
+          'address': (decoded['address'] ?? '').toString(),
+          'postalCode': (decoded['postalCode'] ?? '').toString(),
+          'baseAddress': (decoded['baseAddress'] ?? '').toString(),
+          'detailAddress': (decoded['detailAddress'] ?? '').toString(),
+        };
+      }
+    } catch (_) {
+      // 신규 저장정보를 읽지 못하면 기존 저장정보 사용
+    }
+  }
+
+  // 기존 고객의 배송정보 호환 처리
   return {
     'depositor': prefs.getString('${key}_depositor') ?? '',
     'recipientName': prefs.getString('${key}_recipientName') ?? '',
     'recipientPhone': prefs.getString('${key}_recipientPhone') ?? '',
     'address': prefs.getString('${key}_address') ?? '',
+    'postalCode': '',
+    'baseAddress': '',
+    'detailAddress': '',
   };
 }
 
-// 149-7-43-4단계: 주문 성공 시 배송정보 저장
+// 주문 성공 시 회원별 마지막 배송정보 저장
 Future<void> saveLastDeliveryInfo({
   required String depositor,
   required String recipientName,
   required String recipientPhone,
   required String address,
 
-  // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-1단계:
+  String postalCode = '',
+  String baseAddress = '',
+  String detailAddress = '',
+
   // 주문을 시작한 회원번호 직접 전달
   String? orderMemberId,
 }) async {
   final prefs = await SharedPreferences.getInstance();
 
-  // 주문 회원번호가 전달되면 해당 회원의 저장 공간 사용
-  // 기존 호출부 호환을 위한 현재 회원번호 조회는 임시 유지
   final memberId = orderMemberId ?? prefs.getString('member_id');
 
   // 정상적인 회원번호 형식 확인
@@ -50,30 +83,21 @@ Future<void> saveLastDeliveryInfo({
 
   final key = 'delivery_info_member_$memberId';
 
-  // 153-12-7-13-9-6-5-8-3-4-5-2-3단계:
-  // 마지막 배송정보 저장 결과 확인
-  final depositorSaved = await prefs.setString(
-    '${key}_depositor',
-    depositor.trim(),
-  );
+  // 배송정보 전체를 하나의 JSON으로 구성
+  final deliveryInfo = {
+    'depositor': depositor.trim(),
+    'recipientName': recipientName.trim(),
+    'recipientPhone': recipientPhone.trim(),
+    'address': address.trim(),
+    'postalCode': postalCode.trim(),
+    'baseAddress': baseAddress.trim(),
+    'detailAddress': detailAddress.trim(),
+  };
 
-  final recipientNameSaved = await prefs.setString(
-    '${key}_recipientName',
-    recipientName.trim(),
-  );
+  // 배송정보 통합 저장
+  final saved = await prefs.setString('${key}_json', jsonEncode(deliveryInfo));
 
-  final recipientPhoneSaved = await prefs.setString(
-    '${key}_recipientPhone',
-    recipientPhone.trim(),
-  );
-
-  final addressSaved = await prefs.setString('${key}_address', address.trim());
-
-  // 배송정보 중 하나라도 저장에 실패하면 예외 전달
-  if (!depositorSaved ||
-      !recipientNameSaved ||
-      !recipientPhoneSaved ||
-      !addressSaved) {
+  if (!saved) {
     throw StateError('마지막 배송정보 저장에 실패했습니다.');
   }
 }
@@ -93,6 +117,13 @@ class _CartScreenState extends State<CartScreen> {
   // 주문 진행 및 중복 팝업 진입 보호
   bool _isOrderFlowActive = false;
 
+  // 153-12-7-13-9-6-5-2-1단계:
+  // 장바구니 통합 변경 안내 펼침 상태
+  bool _isCartChangeNoticeExpanded = true;
+
+  // 마지막으로 표시한 변경 안내 정보
+  String? _lastCartChangeNoticeSignature;
+
   // 153-12-7-13-9-6-5-8-3-1단계:
   // 실제 주문 접수 직전 최신 상품 정보 검증 상태
   bool _isFinalOrderValidating = false;
@@ -101,6 +132,131 @@ class _CartScreenState extends State<CartScreen> {
   // 최종 주문 검증 실패 및 주문 차단 안내 메시지
 
   String? _finalOrderValidationError;
+
+  // 153-12-7-13-9-6-5-2-5-2단계:
+  // 배송정보 입력창 주문 불가 안내 전용 팝업
+  Future<void> _showOrderValidationErrorDialog(
+    BuildContext deliveryContext,
+    String message,
+  ) async {
+    // 배송정보 입력창이 종료되었으면 표시하지 않음
+    if (!mounted ||
+        !deliveryContext.mounted ||
+        ModalRoute.of(deliveryContext)?.isCurrent != true) {
+      return;
+    }
+
+    // 입력 중인 키보드 닫기
+    FocusScope.of(deliveryContext).unfocus();
+
+    // 153-12-7-13-9-6-5-2-5-11단계:
+    // 주문 불가 안내 팝업 Route 생명주기 관리
+    final errorDialogRoute = DialogRoute<void>(
+      context: deliveryContext,
+      barrierDismissible: false,
+      builder: (errorDialogContext) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          title: const Row(
+            children: [
+              Icon(
+                Icons.info_outline_rounded,
+                color: Color(0xFFF47B08),
+                size: 28,
+              ),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  '주문 확인 안내',
+                  style: TextStyle(
+                    fontSize: 19,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF244C3A),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFF3E1),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0xFFE9C79D)),
+                  ),
+                  child: Text(
+                    message,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      height: 1.6,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF80501F),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                const Text(
+                  '입력하신 배송정보는 그대로 유지됩니다.',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    color: Color(0xFF607568),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: () {
+                  // 안내 팝업이 현재 표시 중인 경우에만 종료
+                  if (!errorDialogContext.mounted ||
+                      ModalRoute.of(errorDialogContext)?.isCurrent != true) {
+                    return;
+                  }
+
+                  Navigator.pop(errorDialogContext);
+                },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF244C3A),
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                child: const Text(
+                  '확인했어요',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    // 주문 불가 안내 팝업 실행
+    await Navigator.of(
+      deliveryContext,
+      rootNavigator: true,
+    ).push<void>(errorDialogRoute);
+
+    // 팝업 종료 애니메이션 및 Route 제거 완료 대기
+    await errorDialogRoute.completed;
+  }
 
   // 153-12-7-13-9-6-5-8-3-4-5-2-4-1단계:
   // 정상 주문 접수 완료 팝업 전용 함수
@@ -152,272 +308,630 @@ class _CartScreenState extends State<CartScreen> {
     widget.onOrderCompleted?.call();
   }
 
-  // 153-12-7-13-9-6-4-6-2단계:
-  // 상품 제거 및 가격 변경 고객 안내 복구
-  Widget _buildCartChangeNotice(CartProvider cartProvider) {
-    if (!cartProvider.hasPendingCartChanges) {
-      return const SizedBox.shrink();
-    }
-
-    final removedItems = cartProvider.pendingRemovedItems;
-
-    final priceChanges = cartProvider.pendingPriceChanges;
-
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFFFFF3E1),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFE9C79D)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Row(
-            children: [
-              Icon(
-                Icons.info_outline_rounded,
-                color: Color(0xFFF47B08),
-                size: 25,
-              ),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  '장바구니 상품 변경 안내',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF80501F),
-                  ),
-                ),
-              ),
-            ],
-          ),
-
-          const SizedBox(height: 10),
-
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 160),
-            child: SingleChildScrollView(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // 숨김·삭제 상품 제거 안내
-                  if (removedItems.isNotEmpty) ...[
-                    const Text(
-                      '현재 주문할 수 없는 반찬이 '
-                      '장바구니에서 제외되었어요.',
-                      style: TextStyle(
-                        fontSize: 13,
-                        height: 1.5,
-                        color: Color(0xFF80501F),
-                      ),
-                    ),
-
-                    const SizedBox(height: 6),
-
-                    ...removedItems.map(
-                      (item) => Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: Text(
-                          '• ${item.banchan.name} '
-                          '(${item.quantity}개)',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFF80501F),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  if (removedItems.isNotEmpty && priceChanges.isNotEmpty)
-                    const Divider(height: 24, color: Color(0xFFE9C79D)),
-
-                  // 가격 변경 안내
-                  if (priceChanges.isNotEmpty) ...[
-                    const Text(
-                      '반찬 가격이 변경되었어요.',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF80501F),
-                      ),
-                    ),
-
-                    const SizedBox(height: 8),
-
-                    ...priceChanges.map(
-                      (change) => Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              change.productName,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: Color(0xFF80501F),
-                              ),
-                            ),
-
-                            const SizedBox(height: 4),
-
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 4,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                Text(
-                                  '${change.oldPrice}원',
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    color: Colors.grey,
-                                    decoration: TextDecoration.lineThrough,
-                                  ),
-                                ),
-                                const Icon(
-                                  Icons.arrow_forward_rounded,
-                                  size: 16,
-                                  color: Color(0xFF80501F),
-                                ),
-                                Text(
-                                  '${change.newPrice}원',
-                                  style: const TextStyle(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.bold,
-                                    color: Color(0xFFF47B08),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-
-          const SizedBox(height: 8),
-
-          const Text(
-            '변경된 장바구니 내용을 확인해 주세요.',
-            style: TextStyle(
-              fontSize: 12,
-              height: 1.5,
-              color: Color(0xFF80501F),
-            ),
-          ),
-
-          const SizedBox(height: 8),
-
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton(
-              onPressed: cartProvider.isRefreshingCart
-                  ? null
-                  : cartProvider.dismissCartChangeNotice,
-              style: TextButton.styleFrom(
-                foregroundColor: Colors.white,
-                backgroundColor: const Color(0xFF244C3A),
-                disabledForegroundColor: Colors.white70,
-                disabledBackgroundColor: Colors.grey,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              child: const Text(
-                '변경 내용을 확인했어요',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
-              ),
-            ),
-          ),
-        ],
-      ),
+  // 153-12-7-13-9-6-5-2-2단계:
+  // 장바구니 안내용 가격 천 단위 구분
+  String _formatCartNoticePrice(int price) {
+    return price.toString().replaceAllMapped(
+      RegExp(r'\B(?=(\d{3})+(?!\d))'),
+      (_) => ',',
     );
   }
 
-  // 153-12-7-13-9-6-4-6-3단계:
-  // 판매중지 상품 장바구니 유지 및 고객 안내
-  Widget _buildStoppedCartNotice(CartProvider cartProvider) {
-    final stoppedCount = cartProvider.stoppedCartItemCount;
-
-    if (stoppedCount == 0) {
-      return const SizedBox.shrink();
-    }
-
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFFFFF3E1),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFE9C79D)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Icon(
-            Icons.info_outline_rounded,
-            color: Color(0xFFF47B08),
-            size: 25,
+  // 153-12-7-13-11-7-2단계:
+  // 상품금액 및 배송비 공통 표시 행
+  Widget _buildOrderAmountRow(
+    String label,
+    String amount, {
+    bool emphasized = false,
+  }) {
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: emphasized ? 16 : 13,
+              fontWeight: emphasized ? FontWeight.bold : FontWeight.w500,
+              color: const Color(0xFF244C3A),
+            ),
           ),
+        ),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(
+            amount,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: emphasized ? 20 : 14,
+              fontWeight: FontWeight.bold,
+              color: emphasized
+                  ? const Color(0xFFF47B08)
+                  : const Color(0xFF244C3A),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 
-          const SizedBox(width: 10),
+  // 장바구니 및 주문 확인창 공통 금액 표시
+  Widget _buildOrderAmountSummary({
+    required int productTotalPrice,
+    required int deliveryFee,
+    required int totalPrice,
+    bool showFreeDeliveryGuide = false,
+    bool isUnconfirmed = false,
+  }) {
+    final remaining = OrderPricing.freeDeliveryThreshold - productTotalPrice;
 
-          Expanded(
+    final progress = (productTotalPrice / OrderPricing.freeDeliveryThreshold)
+        .clamp(0.0, 1.0)
+        .toDouble();
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _buildOrderAmountRow(
+          '전체 상품금액',
+          isUnconfirmed
+              ? '금액 미확정'
+              : '${_formatCartNoticePrice(productTotalPrice)}원',
+        ),
+        const SizedBox(height: 6),
+
+        _buildOrderAmountRow(
+          '배송비',
+          isUnconfirmed
+              ? '미확정'
+              : deliveryFee == 0
+              ? '무료배송'
+              : '${_formatCartNoticePrice(deliveryFee)}원',
+        ),
+
+        // 무료배송 안내
+        if (showFreeDeliveryGuide &&
+            !isUnconfirmed &&
+            productTotalPrice > 0) ...[
+          const SizedBox(height: 10),
+
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF3F6F0),
+              borderRadius: BorderRadius.circular(8),
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  '판매 준비중인 반찬 안내',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF80501F),
-                  ),
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.local_shipping_outlined,
+                      size: 20,
+                      color: Color(0xFF244C3A),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        remaining <= 0
+                            ? '무료배송이 적용되었어요!'
+                            : '${_formatCartNoticePrice(remaining)}원 '
+                                  '더 주문하면 무료배송!',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF244C3A),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
+                const SizedBox(height: 8),
 
-                const SizedBox(height: 6),
-
-                Text(
-                  '현재 판매 준비중인 반찬이 '
-                  '$stoppedCount종 있어요.',
-                  style: const TextStyle(
-                    fontSize: 13,
-                    height: 1.5,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF80501F),
-                  ),
-                ),
-
-                const SizedBox(height: 6),
-
-                const Text(
-                  '판매가 재개되면 다시 주문할 수 있어요.\n'
-                  '지금 주문하시려면 해당 반찬을 '
-                  '제외해 주세요.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 1.5,
-                    color: Color(0xFF80501F),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(5),
+                  child: LinearProgressIndicator(
+                    value: progress,
+                    minHeight: 5,
+                    backgroundColor: const Color(0xFFDCE6D9),
+                    valueColor: const AlwaysStoppedAnimation<Color>(
+                      Color(0xFF244C3A),
+                    ),
                   ),
                 ),
               ],
             ),
           ),
+        ],
+
+        const Divider(height: 20),
+
+        _buildOrderAmountRow(
+          '최종 입금금액',
+          isUnconfirmed ? '금액 미확정' : '${_formatCartNoticePrice(totalPrice)}원',
+          emphasized: true,
+        ),
+      ],
+    );
+  }
+
+  // 153-12-7-13-9-6-5-2-2단계:
+  // 가격 변경·판매중지·상품 제외 통합 안내
+  Widget _buildCartChangeNotice(CartProvider cartProvider) {
+    final removedItems = cartProvider.pendingRemovedItems;
+    final priceChanges = cartProvider.pendingPriceChanges;
+    final stoppedItems = cartProvider.stoppedCartItems;
+    // 153-12-7-13-10-3-9-2-3단계:
+    // 로그인 복원 중 자동 제외된 품목 안내 통합
+    final restoredRemovedCount = cartProvider.removedItemsDuringRestore;
+
+    // 153-12-7-13-10-3-7-3-4단계:
+    // 변경 안내 확인 저장 진행 상태
+    if (cartProvider.isConfirmingCartChanges) {
+      return const Padding(
+        padding: EdgeInsets.all(16),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 22,
+              height: 22,
+              child: CircularProgressIndicator(
+                strokeWidth: 2.5,
+                color: Color(0xFF244C3A),
+              ),
+            ),
+            SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                '변경된 구매 옵션 정보를 저장하고 있어요.',
+                style: TextStyle(fontSize: 13, color: Color(0xFF244C3A)),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // 안내할 내용이 없는 경우
+    if (removedItems.isEmpty &&
+        priceChanges.isEmpty &&
+        stoppedItems.isEmpty &&
+        restoredRemovedCount == 0) {
+      _lastCartChangeNoticeSignature = null;
+      _isCartChangeNoticeExpanded = true;
+
+      return const SizedBox.shrink();
+    }
+
+    // 동일 상품에 여러 변경 사항이 발생해도
+    // 전체 안내 상품 수는 중복 집계하지 않음
+    final affectedProductIds = <int>{
+      ...removedItems.map((item) => item.banchan.id),
+      ...priceChanges.map((change) => change.productId),
+      ...stoppedItems.map((item) => item.banchan.id),
+    };
+
+    // 153-12-7-13-10-3-7-3-1단계:
+    // 구매 옵션별 변경 안내 비교 기준
+    final signatureParts = <String>[
+      if (restoredRemovedCount > 0) 'restoreRemoved:$restoredRemovedCount',
+
+      ...removedItems.map((item) => 'removed:${item.itemKey}:${item.quantity}'),
+      ...priceChanges.map(
+        (change) =>
+            'changed:${change.itemKey}:'
+            '${change.oldPrice}:${change.newPrice}:'
+            '${change.oldNetWeight}:${change.newNetWeight}',
+      ),
+      ...stoppedItems.map((item) => 'stopped:${item.itemKey}'),
+    ]..sort();
+
+    final currentSignature = signatureParts.join('|');
+
+    // 새로운 변경 내용 발생 시 안내 자동 펼치기
+    if (_lastCartChangeNoticeSignature != currentSignature) {
+      _lastCartChangeNoticeSignature = currentSignature;
+      _isCartChangeNoticeExpanded = true;
+    }
+
+    const noticeTextColor = Color(0xFF80501F);
+    const noticeBorderColor = Color(0xFFE9C79D);
+    const greenColor = Color(0xFF244C3A);
+    const orangeColor = Color(0xFFF47B08);
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF3E1),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: noticeBorderColor),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 통합 안내 제목 및 접기·펼치기
+          InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () {
+              setState(() {
+                _isCartChangeNoticeExpanded = !_isCartChangeNoticeExpanded;
+              });
+            },
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(
+                  Icons.info_outline_rounded,
+                  color: orangeColor,
+                  size: 25,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        '장바구니 상품 변경 안내',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.bold,
+                          color: noticeTextColor,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        restoredRemovedCount > 0
+                            ? '변경된 장바구니 정보를 확인해 주세요.'
+                            : '반찬 ${affectedProductIds.length}종의 '
+                                  '주문 정보를 확인해 주세요.',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          height: 1.5,
+                          color: noticeTextColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  _isCartChangeNoticeExpanded
+                      ? Icons.keyboard_arrow_up_rounded
+                      : Icons.keyboard_arrow_down_rounded,
+                  color: noticeTextColor,
+                  size: 26,
+                ),
+              ],
+            ),
+          ),
+
+          // 상세 변경 안내
+          if (_isCartChangeNoticeExpanded) ...[
+            // 로그인 복원 중 자동 제외된 품목
+            if (restoredRemovedCount > 0) ...[
+              const Divider(height: 24, color: noticeBorderColor),
+              Row(
+                children: [
+                  const Icon(
+                    Icons.remove_shopping_cart_outlined,
+                    size: 19,
+                    color: noticeTextColor,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '복원 중 장바구니 제외 · '
+                      '$restoredRemovedCount건',
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                        color: noticeTextColor,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                '장바구니를 불러오는 과정에서 '
+                '현재 주문할 수 없는 품목을 제외했어요.',
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.5,
+                  color: noticeTextColor,
+                ),
+              ),
+            ],
+            // 1. 가격 변경 상품
+            if (priceChanges.isNotEmpty) ...[
+              const Divider(height: 24, color: noticeBorderColor),
+              Row(
+                children: [
+                  const Icon(
+                    Icons.currency_exchange_rounded,
+                    size: 19,
+                    color: orangeColor,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '구매 옵션 변경 · ${priceChanges.length}건',
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                        color: noticeTextColor,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+
+              // 153-12-7-13-10-3-7-3-2단계:
+              // 구매 옵션별 가격 및 내용량 변경 안내
+              ...priceChanges.map((change) {
+                final isPriceIncreased = change.newPrice > change.oldPrice;
+
+                final priceColor = isPriceIncreased
+                    ? const Color(0xFFC2410C)
+                    : greenColor;
+
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFFFBF5),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: noticeBorderColor),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '${change.productName} '
+                          '(${change.quantity}개)',
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                            color: noticeTextColor,
+                          ),
+                        ),
+
+                        const SizedBox(height: 8),
+
+                        // 변경 전 구매 옵션
+                        Text(
+                          '변경 전: '
+                          '${_formatCartNoticePrice(change.oldPrice)}원'
+                          ' / ${change.oldNetWeight}',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: Colors.grey,
+                            decoration: TextDecoration.lineThrough,
+                          ),
+                        ),
+
+                        const SizedBox(height: 5),
+
+                        // 변경 후 구매 옵션
+                        Text(
+                          '변경 후: '
+                          '${_formatCartNoticePrice(change.newPrice)}원'
+                          ' / ${change.newNetWeight}',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                            color: change.hasPriceChanged
+                                ? priceColor
+                                : greenColor,
+                          ),
+                        ),
+
+                        const SizedBox(height: 8),
+
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            if (change.hasPriceChanged)
+                              Text(
+                                isPriceIncreased ? '가격 인상' : '가격 인하',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: priceColor,
+                                ),
+                              ),
+
+                            if (change.hasNetWeightChanged)
+                              const Text(
+                                '내용량 변경',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: noticeTextColor,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              }),
+            ],
+
+            // 2. 판매 준비중 상품
+            if (stoppedItems.isNotEmpty) ...[
+              const Divider(height: 24, color: noticeBorderColor),
+              Row(
+                children: [
+                  const Icon(
+                    Icons.schedule_rounded,
+                    size: 19,
+                    color: Color(0xFFD47818),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '판매 준비중 · ${stoppedItems.length}건',
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                        color: noticeTextColor,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+
+              ...stoppedItems.map(
+                (item) => Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(
+                    '• ${item.banchan.name}\n'
+                    '  ${_cartOptionLabel(item)}'
+                    ' / ${item.quantity}개',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: noticeTextColor,
+                    ),
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: 6),
+              const Text(
+                '판매가 재개되면 다시 주문할 수 있어요.\n'
+                '지금 주문하시려면 해당 품목을 '
+                '장바구니에서 제외해 주세요.',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.6,
+                  color: noticeTextColor,
+                ),
+              ),
+            ],
+
+            // 3. 숨김·삭제로 장바구니에서 제외된 상품
+            if (removedItems.isNotEmpty) ...[
+              const Divider(height: 24, color: noticeBorderColor),
+              Row(
+                children: [
+                  const Icon(
+                    Icons.remove_shopping_cart_outlined,
+                    size: 19,
+                    color: noticeTextColor,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '장바구니 제외 · ${removedItems.length}건',
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                        color: noticeTextColor,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+
+              ...removedItems.map(
+                (item) => Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(
+                    '• ${item.banchan.name}\n'
+                    '  ${_cartOptionLabel(item)}'
+                    ' / ${item.quantity}개',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: noticeTextColor,
+                    ),
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: 6),
+              const Text(
+                '현재 주문할 수 없는 품목은 '
+                '장바구니에서 제외했어요.',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.6,
+                  color: noticeTextColor,
+                ),
+              ),
+            ],
+          ],
+
+          // 가격 변경 및 자동 제외 내역 고객 확인
+          // 판매중지 안내는 확인 여부와 관계없이 유지
+          if (cartProvider.hasPendingCartChanges ||
+              restoredRemovedCount > 0) ...[
+            const Divider(height: 24, color: noticeBorderColor),
+            const Text(
+              '변경된 장바구니 내용을 확인해 주세요.',
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.5,
+                color: noticeTextColor,
+              ),
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: TextButton(
+                onPressed:
+                    !cartProvider.canModifyCart || !_isCartChangeNoticeExpanded
+                    ? null
+                    : () async {
+                        if (cartProvider.hasPendingCartChanges) {
+                          await cartProvider.dismissCartChangeNotice();
+                        }
+
+                        if (!mounted) return;
+
+                        if (cartProvider.hasPendingCartChanges) {
+                          _showCartActionMessage(
+                            '변경 내용을 저장하지 못했어요. '
+                            '다시 확인해 주세요.',
+                            isError: true,
+                          );
+
+                          return;
+                        }
+
+                        cartProvider.dismissRestoreNotice();
+                      },
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.white,
+                  backgroundColor: greenColor,
+                  disabledForegroundColor: Colors.white70,
+                  disabledBackgroundColor: Colors.grey,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                child: const Text(
+                  '변경 내용을 확인했어요',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -437,9 +951,11 @@ class _CartScreenState extends State<CartScreen> {
         child: Align(
           alignment: Alignment.centerRight,
           child: TextButton.icon(
-            onPressed: () async {
-              await cartProvider.refreshCartProducts();
-            },
+            onPressed: cartProvider.isConfirmingCartChanges
+                ? null
+                : () async {
+                    await cartProvider.refreshCartProducts();
+                  },
             icon: const Icon(Icons.refresh_rounded, size: 19),
             label: const Text(
               '새로고침',
@@ -519,9 +1035,11 @@ class _CartScreenState extends State<CartScreen> {
                   Align(
                     alignment: Alignment.centerRight,
                     child: ElevatedButton.icon(
-                      onPressed: () async {
-                        await cartProvider.refreshCartProducts();
-                      },
+                      onPressed: cartProvider.isConfirmingCartChanges
+                          ? null
+                          : () async {
+                              await cartProvider.refreshCartProducts();
+                            },
                       icon: const Icon(Icons.refresh_rounded, size: 18),
                       label: const Text(
                         '다시 시도',
@@ -553,83 +1071,282 @@ class _CartScreenState extends State<CartScreen> {
     );
   }
 
-  // 153-12-7-13-9-6-3-6-2단계:
-  // 로그인 복원 중 제거된 상품 고객 안내
-  Widget _buildRestoreNotice(CartProvider cartProvider) {
-    final removedCount = cartProvider.removedItemsDuringRestore;
+  // 153-12-7-13-10-3-7-2-1단계:
+  // 장바구니 반찬 대표사진
+  Widget _buildCartProductImage(CartItem item) {
+    final imageUrl = getImageUrl(item.banchan.imageUrl);
+    final imageUri = Uri.tryParse(imageUrl);
 
-    if (removedCount == 0) {
-      return const SizedBox.shrink();
+    final hasValidImage =
+        imageUrl.isNotEmpty &&
+        imageUri != null &&
+        imageUri.path.startsWith('/images/products/');
+
+    Widget fallbackImage() {
+      return Container(
+        width: 70,
+        height: 70,
+        color: Colors.orange.shade50,
+        child: const Icon(Icons.fastfood, color: Colors.orange),
+      );
     }
 
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: hasValidImage
+          ? Image.network(
+              imageUrl,
+              width: 70,
+              height: 70,
+              fit: BoxFit.cover,
+              errorBuilder: (context, error, stackTrace) => fallbackImage(),
+            )
+          : fallbackImage(),
+    );
+  }
+
+  // 구매 옵션 표시용 가격 및 내용량
+  String _cartOptionLabel(CartItem item) {
+    if (!item.hasValidPurchaseOption) {
+      return '구매 옵션 재선택 필요';
+    }
+
+    return '${_formatCartNoticePrice(item.unitPrice)}원'
+        ' / ${item.netWeight}';
+  }
+
+  // 장바구니 조작 결과 안내
+  void _showCartActionMessage(String message, {bool isError = false}) {
+    if (!mounted) return;
+
+    final messenger = ScaffoldMessenger.of(context);
+
+    messenger.hideCurrentSnackBar();
+
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: isError
+            ? const Color(0xFF80501F)
+            : const Color(0xFF244C3A),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  // 구매 옵션 식별값 기준 현재 품목 수량 변경
+  void _changeCartItemQuantity(
+    CartProvider cartProvider,
+    String itemKey, {
+    required bool increase,
+  }) {
+    if (!cartProvider.canModifyCart) return;
+
+    final index = cartProvider.items.indexWhere(
+      (item) => item.itemKey == itemKey,
+    );
+
+    if (index < 0) return;
+
+    if (increase) {
+      cartProvider.increaseQuantity(index);
+    } else {
+      // 수량 1개에서는 개별 삭제 버튼 사용
+      if (cartProvider.items[index].quantity <= 1) {
+        return;
+      }
+
+      cartProvider.decreaseQuantity(index);
+    }
+  }
+
+  // 구매 옵션별 장바구니 표시
+  Widget _buildCartPurchaseOption(CartProvider cartProvider, CartItem item) {
+    final isStopped =
+        !item.banchan.isSaleEnabled || item.option?.isSaleEnabled == false;
+
+    final needsSelection = !item.hasValidPurchaseOption;
+
+    final hasPendingChange = cartProvider.pendingPriceChanges.any(
+      (change) => change.itemKey == item.itemKey,
+    );
+
+    final canModify = cartProvider.canModifyCart;
+
+    final canIncrease =
+        canModify &&
+        !isStopped &&
+        !needsSelection &&
+        !hasPendingChange &&
+        item.isVisible &&
+        item.quantity < 99;
+
     return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-      padding: const EdgeInsets.all(14),
+      key: ValueKey(item.itemKey),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: const Color(0xFFFFF3E1),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFE9C79D)),
+        color: isStopped || needsSelection
+            ? const Color(0xFFF0F0ED)
+            : const Color(0xFFFFFBF5),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE2E8DF)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // 구매 옵션 가격 및 내용량
           Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Icon(
-                Icons.info_outline_rounded,
-                color: Color(0xFFF47B08),
-                size: 25,
-              ),
-              const SizedBox(width: 10),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      '장바구니 상품 변경 안내',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF80501F),
-                      ),
+                child: Text(
+                  _cartOptionLabel(item),
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF244C3A),
+                  ),
+                ),
+              ),
+
+              // 구매 옵션 개별 삭제
+              IconButton(
+                tooltip: '구매 옵션 삭제',
+                icon: const Icon(Icons.delete_outline_rounded, size: 22),
+                color: const Color(0xFF80501F),
+                onPressed: canModify
+                    ? () => _deleteCartPurchaseOption(cartProvider, item)
+                    : null,
+              ),
+            ],
+          ),
+
+          if (isStopped)
+            const Text(
+              '현재 판매 준비중',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: Color(0xFFD47818),
+              ),
+            ),
+
+          if (needsSelection)
+            const Text(
+              '상품 상세화면에서 구매 옵션을 다시 담은 후 '
+              '기존 품목을 삭제해 주세요.',
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.5,
+                color: Color(0xFF80501F),
+              ),
+            ),
+
+          if (hasPendingChange)
+            const Text(
+              '변경된 구매 옵션 정보를 확인해 주세요.',
+              style: TextStyle(fontSize: 12, color: Color(0xFF80501F)),
+            ),
+
+          // 구매 옵션별 수량 및 소계
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: '수량 감소',
+                    icon: const Icon(Icons.remove_circle_outline),
+                    color: const Color(0xFF244C3A),
+                    onPressed: canModify && item.quantity > 1
+                        ? () => _changeCartItemQuantity(
+                            cartProvider,
+                            item.itemKey,
+                            increase: false,
+                          )
+                        : null,
+                  ),
+                  Text(
+                    '${item.quantity}',
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.bold,
                     ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '현재 주문할 수 없는 반찬 '
-                      '$removedCount종이 장바구니에서 '
-                      '제외되었어요.',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        height: 1.5,
-                        color: Color(0xFF80501F),
-                      ),
-                    ),
-                  ],
+                  ),
+                  IconButton(
+                    tooltip: '수량 증가',
+                    icon: const Icon(Icons.add_circle_outline),
+                    color: const Color(0xFF244C3A),
+                    onPressed: canIncrease
+                        ? () => _changeCartItemQuantity(
+                            cartProvider,
+                            item.itemKey,
+                            increase: true,
+                          )
+                        : null,
+                  ),
+                ],
+              ),
+              // 153-12-7-13-10-3-9-2-1단계:
+              // 구매 옵션별 소계 오른쪽 정렬
+              Expanded(
+                child: Text(
+                  needsSelection
+                      ? '금액 미확정'
+                      : '${_formatCartNoticePrice(item.subtotal)}원',
+                  textAlign: TextAlign.right,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFFF47B08),
+                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton(
-              onPressed: cartProvider.dismissRestoreNotice,
-              style: TextButton.styleFrom(
-                foregroundColor: Colors.white,
-                backgroundColor: const Color(0xFF244C3A),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
+
+          const Divider(height: 16),
+
+          // 구매 옵션별 개별 요청사항
+          InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: canModify && !needsSelection
+                ? () => _editCartItemMemo(cartProvider, item)
+                : null,
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFE2E8DF)),
               ),
-              child: const Text(
-                '확인했어요',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.edit_note_rounded,
+                    color: Color(0xFF607568),
+                    size: 22,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      item.itemMemo.isEmpty ? '개별 요청사항 입력' : item.itemMemo,
+                      style: TextStyle(
+                        fontSize: 13,
+                        height: 1.5,
+                        color: item.itemMemo.isEmpty
+                            ? Colors.grey
+                            : const Color(0xFF244C3A),
+                      ),
+                    ),
+                  ),
+                  const Icon(
+                    Icons.chevron_right_rounded,
+                    color: Color(0xFF607568),
+                  ),
+                ],
               ),
             ),
           ),
@@ -638,10 +1355,290 @@ class _CartScreenState extends State<CartScreen> {
     );
   }
 
+  // 동일 반찬의 구매 옵션을 하나의 카드로 표시
+  Widget _buildCartProductCard(
+    CartProvider cartProvider,
+    List<CartItem> productItems,
+  ) {
+    final firstItem = productItems.first;
+
+    final productTotal = productItems.fold<int>(
+      0,
+      (sum, item) => sum + item.subtotal,
+    );
+
+    final totalQuantity = productItems.fold<int>(
+      0,
+      (sum, item) => sum + item.quantity,
+    );
+
+    final memoCount = productItems
+        .where((item) => item.itemMemo.isNotEmpty)
+        .length;
+
+    final needsSelection = productItems.any(
+      (item) => !item.hasValidPurchaseOption,
+    );
+
+    final hasStoppedItem = productItems.any(
+      (item) =>
+          !item.banchan.isSaleEnabled || item.option?.isSaleEnabled == false,
+    );
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      color: Colors.white,
+      elevation: 1,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      clipBehavior: Clip.antiAlias,
+      child: ExpansionTile(
+        key: PageStorageKey<String>('cart_product_${firstItem.productId}'),
+        initiallyExpanded: true,
+        maintainState: true,
+        tilePadding: const EdgeInsets.all(12),
+        childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
+        iconColor: const Color(0xFF244C3A),
+        collapsedIconColor: const Color(0xFF244C3A),
+        shape: const Border(),
+        collapsedShape: const Border(),
+        leading: _buildCartProductImage(firstItem),
+        title: Text(
+          firstItem.banchan.name,
+          style: const TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF244C3A),
+          ),
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: 5),
+            Text(
+              '품목 ${productItems.length}종 · '
+              '총 $totalQuantity개',
+              style: const TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              needsSelection
+                  ? '구매 옵션 확인 필요'
+                  : '${_formatCartNoticePrice(productTotal)}원',
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.bold,
+                color: Color(0xFFF47B08),
+              ),
+            ),
+            if (memoCount > 0)
+              Text(
+                '개별 요청사항 $memoCount건',
+                style: const TextStyle(fontSize: 12, color: Color(0xFF607568)),
+              ),
+            if (hasStoppedItem)
+              const Text(
+                '판매 준비중 품목 포함',
+                style: TextStyle(fontSize: 12, color: Color(0xFFD47818)),
+              ),
+          ],
+        ),
+        children: [
+          const Divider(height: 18),
+
+          ...productItems.map(
+            (item) => _buildCartPurchaseOption(cartProvider, item),
+          ),
+
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '반찬 합계',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF244C3A),
+                  ),
+                ),
+              ),
+              Text(
+                needsSelection
+                    ? '금액 미확정'
+                    : '${_formatCartNoticePrice(productTotal)}원',
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFF47B08),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  // 153-12-7-13-10-3-7-2-2단계:
+  // 구매 옵션별 개별 삭제 확인
+  Future<void> _deleteCartPurchaseOption(
+    CartProvider cartProvider,
+    CartItem item,
+  ) async {
+    if (!cartProvider.canModifyCart) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('장바구니 품목 삭제'),
+        content: Text(
+          '${item.banchan.name}\n'
+          '${_cartOptionLabel(item)}\n'
+          '수량 ${item.quantity}개\n\n'
+          '해당 품목을 삭제하시겠어요?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('취소'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('삭제', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted || confirmed != true || !cartProvider.canModifyCart) {
+      return;
+    }
+
+    // 팝업 표시 중 품목이 변경되었으면 삭제하지 않음
+    if (!cartProvider.items.any((current) => identical(current, item))) {
+      _showCartActionMessage('장바구니 정보가 변경되었어요. 다시 확인해 주세요.', isError: true);
+      return;
+    }
+
+    final removed = await cartProvider.removeCartItem(item.itemKey);
+
+    if (!mounted) return;
+
+    _showCartActionMessage(
+      removed ? '장바구니 품목을 삭제했어요.' : '삭제 결과를 다시 확인해 주세요.',
+      isError: !removed,
+    );
+  }
+
+  // 구매 옵션별 개별 요청사항 입력 및 수정
+  Future<void> _editCartItemMemo(
+    CartProvider cartProvider,
+    CartItem item,
+  ) async {
+    if (!cartProvider.canModifyCart) return;
+
+    String draftMemo = item.itemMemo;
+
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Text(
+          '개별 요청사항',
+          style: TextStyle(
+            color: Color(0xFF244C3A),
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                item.banchan.name,
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 6),
+              Text(_cartOptionLabel(item)),
+              const SizedBox(height: 16),
+              TextFormField(
+                initialValue: item.itemMemo,
+                minLines: 3,
+                maxLines: 5,
+                maxLength: 200,
+                onChanged: (value) {
+                  draftMemo = value;
+                },
+                decoration: InputDecoration(
+                  hintText: '예: 맵지 않게 부탁드려요.',
+                  filled: true,
+                  fillColor: const Color(0xFFFFFBF5),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+              const Text(
+                '해당 구매 옵션에만 적용되는 요청사항이에요.',
+                style: TextStyle(fontSize: 12, color: Color(0xFF607568)),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('취소'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF244C3A),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, draftMemo),
+            child: const Text('저장'),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted || result == null || !cartProvider.canModifyCart) {
+      return;
+    }
+
+    // 입력창 표시 중 품목이 변경되었으면 저장하지 않음
+    if (!cartProvider.items.any((current) => identical(current, item))) {
+      _showCartActionMessage('장바구니 정보가 변경되었어요. 다시 확인해 주세요.', isError: true);
+      return;
+    }
+
+    final errorMessage = await cartProvider.updateItemMemo(
+      itemKey: item.itemKey,
+      itemMemo: result,
+    );
+
+    if (!mounted) return;
+
+    _showCartActionMessage(
+      errorMessage ?? '개별 요청사항을 저장했어요.',
+      isError: errorMessage != null,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cartProvider = context.watch<CartProvider>();
     final cartItems = cartProvider.items;
+
+    // 153-12-7-13-10-3-7-2-3단계:
+    // 동일 반찬의 구매 옵션별 장바구니 그룹 구성
+    final groupedProducts = <int, List<CartItem>>{};
+
+    for (final item in cartItems) {
+      groupedProducts.putIfAbsent(item.productId, () => <CartItem>[]).add(item);
+    }
+
+    final productGroups = groupedProducts.values.toList();
 
     return Scaffold(
       body: cartItems.isEmpty
@@ -653,9 +1650,6 @@ class _CartScreenState extends State<CartScreen> {
                 SliverToBoxAdapter(
                   child: _buildCartRefreshNotice(cartProvider),
                 ),
-
-                // 로그인 복원 중 상품 제거 안내
-                SliverToBoxAdapter(child: _buildRestoreNotice(cartProvider)),
 
                 // 상품 제거 및 가격 변경 안내
                 SliverToBoxAdapter(child: _buildCartChangeNotice(cartProvider)),
@@ -744,22 +1738,13 @@ class _CartScreenState extends State<CartScreen> {
                         child: _buildCartRefreshNotice(cartProvider),
                       ),
 
-                      // 로그인 복원 중 상품 제거 안내
-                      SliverToBoxAdapter(
-                        child: _buildRestoreNotice(cartProvider),
-                      ),
-
                       // 상품 제거 및 가격 변경 안내
                       SliverToBoxAdapter(
                         child: _buildCartChangeNotice(cartProvider),
                       ),
 
-                      // 판매중지 상품 안내
-                      SliverToBoxAdapter(
-                        child: _buildStoppedCartNotice(cartProvider),
-                      ),
-
-                      // 장바구니 상품 목록
+                      // 153-12-7-13-10-3-7-2-4단계:
+                      // 반찬별 B 카드형 장바구니 목록
                       SliverPadding(
                         padding: const EdgeInsets.all(12),
                         sliver: SliverList(
@@ -767,180 +1752,16 @@ class _CartScreenState extends State<CartScreen> {
                             context,
                             index,
                           ) {
-                            final item = cartItems[index];
+                            final productItems = productGroups[index];
 
-                            // 153-12-7-13-9-6-4-6-3단계:
-                            // 상품별 판매중지 상태 확인
-                            final bool isStopped = !item.banchan.isSaleEnabled;
-
-                            // 153-12-7-13-9-6-4-7단계:
-                            // 장바구니 상품별 수량 변경 가능 여부
-                            final bool canDecrease = cartProvider.canModifyCart;
-
-                            final bool canIncrease =
-                                cartProvider.canModifyCart &&
-                                !isStopped &&
-                                item.banchan.isVisible &&
-                                item.quantity < 99;
-
-                            // 153-11-9-11-6-9-2단계: 장바구니 이미지 주소 검증
-                            final imageUrl = getImageUrl(item.banchan.imageUrl);
-                            final imageUri = Uri.tryParse(imageUrl);
-
-                            final bool hasValidImage =
-                                imageUrl.isNotEmpty &&
-                                imageUri != null &&
-                                imageUri.path.startsWith('/images/products/');
-
-                            return Card(
-                              margin: const EdgeInsets.only(bottom: 12),
-
-                              // 판매중지 상품 카드 배경색
-                              color: isStopped
-                                  ? const Color(0xFFF0F0ED)
-                                  : Colors.white,
-
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                side: BorderSide(
-                                  color: isStopped
-                                      ? const Color(0xFFD5D5D5)
-                                      : Colors.transparent,
-                                ),
-                              ),
-
-                              elevation: isStopped ? 0 : 2,
-                              child: Padding(
-                                padding: const EdgeInsets.all(10.0),
-                                child: Row(
-                                  children: [
-                                    ClipRRect(
-                                      borderRadius: BorderRadius.circular(8),
-                                      child: hasValidImage
-                                          ? Image.network(
-                                              imageUrl,
-                                              width: 70,
-                                              height: 70,
-                                              fit: BoxFit.cover,
-                                              errorBuilder:
-                                                  (
-                                                    context,
-                                                    error,
-                                                    stackTrace,
-                                                  ) => Container(
-                                                    width: 70,
-                                                    height: 70,
-                                                    color:
-                                                        Colors.orange.shade50,
-                                                    child: const Icon(
-                                                      Icons.fastfood,
-                                                      color: Colors.orange,
-                                                    ),
-                                                  ),
-                                            )
-                                          : Container(
-                                              width: 70,
-                                              height: 70,
-                                              color: Colors.orange.shade50,
-                                              child: const Icon(
-                                                Icons.fastfood,
-                                                color: Colors.orange,
-                                              ),
-                                            ),
-                                    ),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            item.banchan.name,
-                                            style: TextStyle(
-                                              fontWeight: FontWeight.bold,
-                                              fontSize: 15,
-                                              color: isStopped
-                                                  ? Colors.grey.shade700
-                                                  : const Color(0xFF244C3A),
-                                            ),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-
-                                          // 판매중지 상품 상태 안내
-                                          if (isStopped) ...[
-                                            const SizedBox(height: 4),
-
-                                            const Text(
-                                              '현재 판매 준비중',
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.bold,
-                                                color: Color(0xFFD47818),
-                                              ),
-                                            ),
-                                          ],
-
-                                          const SizedBox(height: 4),
-
-                                          Text(
-                                            '${item.banchan.price}원',
-                                            style: TextStyle(
-                                              color: isStopped
-                                                  ? Colors.grey.shade600
-                                                  : Colors.orange.shade800,
-                                              fontWeight: FontWeight.bold,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    Row(
-                                      children: [
-                                        IconButton(
-                                          icon: const Icon(
-                                            Icons.remove_circle_outline,
-                                            size: 22,
-                                          ),
-                                          color: const Color(0xFF244C3A),
-                                          disabledColor: Colors.grey.shade400,
-                                          onPressed: canDecrease
-                                              ? () {
-                                                  cartProvider.decreaseQuantity(
-                                                    index,
-                                                  );
-                                                }
-                                              : null,
-                                        ),
-                                        Text(
-                                          '${item.quantity}',
-                                          style: const TextStyle(
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                        IconButton(
-                                          icon: const Icon(
-                                            Icons.add_circle_outline,
-                                            size: 22,
-                                          ),
-                                          color: const Color(0xFF244C3A),
-                                          disabledColor: Colors.grey.shade400,
-                                          onPressed: canIncrease
-                                              ? () {
-                                                  cartProvider.increaseQuantity(
-                                                    index,
-                                                  );
-                                                }
-                                              : null,
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
+                            return KeyedSubtree(
+                              key: ValueKey(productItems.first.productId),
+                              child: _buildCartProductCard(
+                                cartProvider,
+                                productItems,
                               ),
                             );
-                          }, childCount: cartItems.length),
+                          }, childCount: productGroups.length),
                         ),
                       ),
                     ],
@@ -949,7 +1770,7 @@ class _CartScreenState extends State<CartScreen> {
 
                 // 하단 실시간 총 결제 금액 계산 바
                 Container(
-                  padding: const EdgeInsets.all(20),
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
                   decoration: BoxDecoration(
                     color: Colors.white,
                     boxShadow: [
@@ -965,25 +1786,17 @@ class _CartScreenState extends State<CartScreen> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text(
-                              '총 결제 금액',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            Text(
-                              '${cartProvider.totalPrice}원',
-                              style: const TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.redAccent,
-                              ),
-                            ),
-                          ],
+                        // 153-12-7-13-11-7-2단계:
+                        // 장바구니 상품금액·배송비·최종 입금금액
+                        _buildOrderAmountSummary(
+                          productTotalPrice: cartProvider.productTotalPrice,
+                          deliveryFee: cartProvider.deliveryFee,
+                          totalPrice: cartProvider.finalTotalPrice,
+                          showFreeDeliveryGuide:
+                              cartProvider.cartOrderBlockReason == null,
+                          isUnconfirmed:
+                              cartProvider.hasUnselectedPurchaseOptions ||
+                              cartProvider.cartOrderBlockReason != null,
                         ),
                         // 153-12-7-13-9-6-4-7단계:
                         // 현재 주문 차단 사유 고객 안내
@@ -1194,6 +2007,34 @@ class _CartScreenState extends State<CartScreen> {
                                       return;
                                     }
 
+                                    // 주문 확인 팝업 표시 직전 고객 확인 주문 데이터 확보
+                                    final confirmedOrderItems = cartProvider
+                                        .captureConfirmedOrderItems();
+
+                                    // 고객 확인 상품명 고정
+                                    final confirmedProductNames = {
+                                      for (final item in cartProvider.items)
+                                        item.banchan.id: item.banchan.name,
+                                    };
+                                    // 153-12-7-13-11-7-3단계:
+                                    // 고객이 확인할 구매 옵션별 전체 상품금액 고정
+                                    final confirmedProductTotalPrice =
+                                        confirmedOrderItems.fold<int>(
+                                          0,
+                                          (sum, item) => sum + item.subtotal,
+                                        );
+
+                                    // 고객 확인 배송비 고정
+                                    final confirmedDeliveryFee =
+                                        OrderPricing.calculateDeliveryFee(
+                                          confirmedProductTotalPrice,
+                                        );
+
+                                    // 고객 확인 최종 입금금액 고정
+                                    final confirmedTotal =
+                                        confirmedProductTotalPrice +
+                                        confirmedDeliveryFee;
+
                                     // 149-7-43-2단계: 배송정보 입력 전 최종 주문 확인
                                     final confirmed = await showDialog<bool>(
                                       context: context,
@@ -1226,26 +2067,85 @@ class _CartScreenState extends State<CartScreen> {
                                               ),
                                               const SizedBox(height: 16),
 
-                                              ...cartProvider.items.map(
+                                              // 구매 옵션별 최종 주문 확인
+                                              ...confirmedOrderItems.map(
                                                 (item) => Padding(
                                                   padding:
                                                       const EdgeInsets.symmetric(
-                                                        vertical: 6,
+                                                        vertical: 8,
                                                       ),
-                                                  child: Row(
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
                                                     children: [
-                                                      Expanded(
-                                                        child: Text(
-                                                          '${item.banchan.name} × ${item.quantity}',
-                                                        ),
-                                                      ),
                                                       Text(
-                                                        '${item.banchan.price * item.quantity}원',
+                                                        confirmedProductNames[item
+                                                                .id] ??
+                                                            '반찬',
                                                         style: const TextStyle(
+                                                          fontSize: 15,
                                                           fontWeight:
-                                                              FontWeight.w600,
+                                                              FontWeight.bold,
+                                                          color: Color(
+                                                            0xFF244C3A,
+                                                          ),
                                                         ),
                                                       ),
+                                                      const SizedBox(height: 5),
+
+                                                      Row(
+                                                        children: [
+                                                          Expanded(
+                                                            child: Text(
+                                                              '${_formatCartNoticePrice(item.expectedPrice)}원'
+                                                              ' / ${item.expectedNetWeight}'
+                                                              ' × ${item.quantity}개',
+                                                              style:
+                                                                  const TextStyle(
+                                                                    fontSize:
+                                                                        13,
+                                                                  ),
+                                                            ),
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 8,
+                                                          ),
+                                                          Text(
+                                                            '${_formatCartNoticePrice(item.subtotal)}원',
+                                                            style:
+                                                                const TextStyle(
+                                                                  fontWeight:
+                                                                      FontWeight
+                                                                          .bold,
+                                                                  color: Color(
+                                                                    0xFFF47B08,
+                                                                  ),
+                                                                ),
+                                                          ),
+                                                        ],
+                                                      ),
+
+                                                      if (item
+                                                          .itemMemo
+                                                          .isNotEmpty) ...[
+                                                        const SizedBox(
+                                                          height: 6,
+                                                        ),
+                                                        Text(
+                                                          '개별 요청사항: ${item.itemMemo}',
+                                                          style:
+                                                              const TextStyle(
+                                                                fontSize: 12,
+                                                                height: 1.5,
+                                                                color: Color(
+                                                                  0xFF607568,
+                                                                ),
+                                                              ),
+                                                        ),
+                                                      ],
+
+                                                      const Divider(height: 18),
                                                     ],
                                                   ),
                                                 ),
@@ -1253,28 +2153,12 @@ class _CartScreenState extends State<CartScreen> {
 
                                               const Divider(height: 24),
 
-                                              Row(
-                                                mainAxisAlignment:
-                                                    MainAxisAlignment
-                                                        .spaceBetween,
-                                                children: [
-                                                  const Text(
-                                                    '총 주문금액',
-                                                    style: TextStyle(
-                                                      fontWeight:
-                                                          FontWeight.bold,
-                                                    ),
-                                                  ),
-                                                  Text(
-                                                    '${cartProvider.totalPrice}원',
-                                                    style: const TextStyle(
-                                                      color: Color(0xFF244C3A),
-                                                      fontSize: 18,
-                                                      fontWeight:
-                                                          FontWeight.bold,
-                                                    ),
-                                                  ),
-                                                ],
+                                              _buildOrderAmountSummary(
+                                                productTotalPrice:
+                                                    confirmedProductTotalPrice,
+                                                deliveryFee:
+                                                    confirmedDeliveryFee,
+                                                totalPrice: confirmedTotal,
                                               ),
                                             ],
                                           ),
@@ -1313,10 +2197,27 @@ class _CartScreenState extends State<CartScreen> {
                                     // 배송정보 입력 확정 이후 입력 컨트롤러 생성
 
                                     // 마지막 주문 배송정보로 입력창 초기화
-                                    final TextEditingController
-                                    addressController = TextEditingController(
-                                      text: lastDeliveryInfo['address'] ?? '',
-                                    );
+                                    // 주소검색 기반 배송정보 컨트롤러
+                                    final postalCodeController =
+                                        TextEditingController(
+                                          text:
+                                              lastDeliveryInfo['postalCode'] ??
+                                              '',
+                                        );
+
+                                    final baseAddressController =
+                                        TextEditingController(
+                                          text:
+                                              lastDeliveryInfo['baseAddress'] ??
+                                              '',
+                                        );
+
+                                    final detailAddressController =
+                                        TextEditingController(
+                                          text:
+                                              lastDeliveryInfo['detailAddress'] ??
+                                              '',
+                                        );
 
                                     final TextEditingController
                                     depositorController = TextEditingController(
@@ -1688,92 +2589,19 @@ class _CartScreenState extends State<CartScreen> {
                                                     ),
 
                                                     const SizedBox(height: 12),
-                                                    // 149-7-43-5-15단계: 배송지 주소 제목
-                                                    const Align(
-                                                      alignment:
-                                                          Alignment.centerLeft,
-                                                      child: Text(
-                                                        '받으실 배송지 주소',
-                                                        style: TextStyle(
-                                                          fontSize: 14,
-                                                          fontWeight:
-                                                              FontWeight.w600,
-                                                          color: Color(
-                                                            0xFF244C3A,
-                                                          ),
-                                                        ),
-                                                      ),
+                                                    // 공통 배송주소 검색 및 상세주소 입력
+                                                    DeliveryAddressFields(
+                                                      postalCodeController:
+                                                          postalCodeController,
+                                                      baseAddressController:
+                                                          baseAddressController,
+                                                      detailAddressController:
+                                                          detailAddressController,
+                                                      enabled:
+                                                          !_isFinalOrderValidating,
+                                                      legacyAddress:
+                                                          lastDeliveryInfo['address'],
                                                     ),
-                                                    const SizedBox(height: 8),
-                                                    // 149-7-43-5-5단계: 배송지 주소 입력창 디자인
-                                                    TextField(
-                                                      controller:
-                                                          addressController,
-                                                      readOnly:
-                                                          _isFinalOrderValidating,
-                                                      maxLines: 2,
-                                                      minLines: 1,
-                                                      keyboardType:
-                                                          TextInputType
-                                                              .streetAddress,
-                                                      decoration: InputDecoration(
-                                                        hintText: '도로명 주소와 상세주소를 입력해 주세요',
-                                                        floatingLabelBehavior:
-                                                            FloatingLabelBehavior
-                                                                .never,
-                                                        filled: true,
-                                                        fillColor: const Color(
-                                                          0xFFFFFBF5,
-                                                        ),
-                                                        prefixIcon: const Icon(
-                                                          Icons
-                                                              .location_on_outlined,
-                                                          color: Color(
-                                                            0xFF244C3A,
-                                                          ),
-                                                        ),
-                                                        labelStyle:
-                                                            const TextStyle(
-                                                              color: Color(
-                                                                0xFF607568,
-                                                              ),
-                                                              fontSize: 14,
-                                                            ),
-                                                        contentPadding:
-                                                            const EdgeInsets.symmetric(
-                                                              horizontal: 16,
-                                                              vertical: 16,
-                                                            ),
-                                                        enabledBorder:
-                                                            OutlineInputBorder(
-                                                              borderRadius:
-                                                                  BorderRadius.circular(
-                                                                    12,
-                                                                  ),
-                                                              borderSide:
-                                                                  const BorderSide(
-                                                                    color: Color(
-                                                                      0xFFE2E8DF,
-                                                                    ),
-                                                                  ),
-                                                            ),
-                                                        focusedBorder:
-                                                            OutlineInputBorder(
-                                                              borderRadius:
-                                                                  BorderRadius.circular(
-                                                                    12,
-                                                                  ),
-                                                              borderSide:
-                                                                  const BorderSide(
-                                                                    color: Color(
-                                                                      0xFF244C3A,
-                                                                    ),
-                                                                    width: 1.5,
-                                                                  ),
-                                                            ),
-                                                      ),
-                                                    ),
-
                                                     // 149-7-44-9-18단계: 장바구니 주문 요청사항 입력창
                                                     const SizedBox(height: 16),
 
@@ -1848,113 +2676,6 @@ class _CartScreenState extends State<CartScreen> {
                                                       ),
                                                     ),
 
-                                                    // 153-12-7-13-9-6-5-8-3-4-4-2단계:
-                                                    // 최종 주문 검증 실패 및 주문 차단 안내
-                                                    if (_finalOrderValidationError !=
-                                                        null) ...[
-                                                      const SizedBox(
-                                                        height: 16,
-                                                      ),
-
-                                                      Container(
-                                                        width: double.infinity,
-                                                        padding:
-                                                            const EdgeInsets.all(
-                                                              14,
-                                                            ),
-                                                        decoration: BoxDecoration(
-                                                          color: const Color(
-                                                            0xFFFFF3E1,
-                                                          ),
-                                                          borderRadius:
-                                                              BorderRadius.circular(
-                                                                12,
-                                                              ),
-                                                          border: Border.all(
-                                                            color: const Color(
-                                                              0xFFE9C79D,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                        child: Row(
-                                                          crossAxisAlignment:
-                                                              CrossAxisAlignment
-                                                                  .start,
-                                                          children: [
-                                                            const Icon(
-                                                              Icons
-                                                                  .info_outline,
-                                                              color: Color(
-                                                                0xFFD47818,
-                                                              ),
-                                                              size: 24,
-                                                            ),
-
-                                                            const SizedBox(
-                                                              width: 10,
-                                                            ),
-
-                                                            Expanded(
-                                                              child: Column(
-                                                                crossAxisAlignment:
-                                                                    CrossAxisAlignment
-                                                                        .start,
-                                                                children: [
-                                                                  const Text(
-                                                                    '주문 확인 안내',
-                                                                    style: TextStyle(
-                                                                      fontSize:
-                                                                          14,
-                                                                      fontWeight:
-                                                                          FontWeight
-                                                                              .bold,
-                                                                      color: Color(
-                                                                        0xFF80501F,
-                                                                      ),
-                                                                    ),
-                                                                  ),
-
-                                                                  const SizedBox(
-                                                                    height: 6,
-                                                                  ),
-
-                                                                  Text(
-                                                                    _finalOrderValidationError!,
-                                                                    style: const TextStyle(
-                                                                      fontSize:
-                                                                          13,
-                                                                      height:
-                                                                          1.5,
-                                                                      color: Color(
-                                                                        0xFF80501F,
-                                                                      ),
-                                                                    ),
-                                                                  ),
-
-                                                                  const SizedBox(
-                                                                    height: 8,
-                                                                  ),
-
-                                                                  const Text(
-                                                                    '입력하신 배송정보는 그대로 유지됩니다.',
-                                                                    style: TextStyle(
-                                                                      fontSize:
-                                                                          12,
-                                                                      height:
-                                                                          1.5,
-                                                                      color: Color(
-                                                                        0xFF80501F,
-                                                                      ),
-                                                                    ),
-                                                                  ),
-                                                                ],
-                                                              ),
-                                                            ),
-                                                          ],
-                                                        ),
-                                                      ),
-                                                    ],
-
                                                     // 149-7-43-5-6단계: 최종 주문금액 표시
                                                     const SizedBox(height: 20),
 
@@ -1980,36 +2701,13 @@ class _CartScreenState extends State<CartScreen> {
                                                           ),
                                                         ),
                                                       ),
-                                                      child: Row(
-                                                        children: [
-                                                          const Expanded(
-                                                            child: Text(
-                                                              '최종 주문금액',
-                                                              style: TextStyle(
-                                                                fontSize: 14,
-                                                                fontWeight:
-                                                                    FontWeight
-                                                                        .w600,
-                                                                color: Color(
-                                                                  0xFF607568,
-                                                                ),
-                                                              ),
-                                                            ),
-                                                          ),
-                                                          Text(
-                                                            '${cartProvider.totalPrice}원',
-                                                            style:
-                                                                const TextStyle(
-                                                                  fontSize: 20,
-                                                                  fontWeight:
-                                                                      FontWeight
-                                                                          .bold,
-                                                                  color: Color(
-                                                                    0xFF244C3A,
-                                                                  ),
-                                                                ),
-                                                          ),
-                                                        ],
+                                                      child: _buildOrderAmountSummary(
+                                                        productTotalPrice:
+                                                            confirmedProductTotalPrice,
+                                                        deliveryFee:
+                                                            confirmedDeliveryFee,
+                                                        totalPrice:
+                                                            confirmedTotal,
                                                       ),
                                                     ),
                                                   ],
@@ -2099,6 +2797,28 @@ class _CartScreenState extends State<CartScreen> {
                                                             return;
                                                           }
 
+                                                          // 이전 주문의 접수 여부가 불명확하면
+                                                          // 동일 배송정보 입력 팝업에서 재접수 차단
+                                                          if (hasOrderRequestStarted &&
+                                                              cartProvider
+                                                                  .isOrderSubmissionUnknown) {
+                                                            setDialogState(() {
+                                                              _finalOrderValidationError =
+                                                                  '이전 주문의 접수 여부를 확인하지 못했어요.\n\n'
+                                                                  '현재 주문 창을 닫고 주문내역을 먼저 확인해 주세요.';
+                                                            });
+
+                                                            // 153-12-7-13-9-6-5-2-5-3단계:
+                                                            // 이전 주문 접수 여부 불명확 안내 즉시 표시
+                                                            await _showOrderValidationErrorDialog(
+                                                              dialogContext,
+                                                              _finalOrderValidationError!,
+                                                            );
+
+                                                            return;
+                                                          }
+
+                                                          // 필수 배송정보 입력 확인
                                                           if (depositorController
                                                                   .text
                                                                   .trim()
@@ -2110,20 +2830,40 @@ class _CartScreenState extends State<CartScreen> {
                                                               recipientPhoneController
                                                                   .text
                                                                   .trim()
-                                                                  .isEmpty ||
-                                                              addressController
-                                                                  .text
-                                                                  .trim()
                                                                   .isEmpty) {
-                                                            ScaffoldMessenger.of(
-                                                              context,
-                                                            ).showSnackBar(
-                                                              const SnackBar(
-                                                                content: Text(
-                                                                  '⚠️ 입금자명, 받으시는 분, 연락처, 배송 주소를 모두 입력해주세요.',
-                                                                ),
-                                                              ),
+                                                            await _showOrderValidationErrorDialog(
+                                                              dialogContext,
+                                                              '입금자명, 받으시는 분, 연락처를 모두 입력해 주세요.',
                                                             );
+
+                                                            return;
+                                                          }
+
+                                                          // 고객이 선택한 배송주소 확보
+                                                          final selectedAddress =
+                                                              DeliveryAddress(
+                                                                postalCode:
+                                                                    postalCodeController
+                                                                        .text
+                                                                        .trim(),
+                                                                baseAddress:
+                                                                    baseAddressController
+                                                                        .text
+                                                                        .trim(),
+                                                                detailAddress:
+                                                                    detailAddressController
+                                                                        .text
+                                                                        .trim(),
+                                                              );
+
+                                                          // 주소검색 및 배송주소 유효성 검증
+                                                          if (!selectedAddress
+                                                              .isValid) {
+                                                            await _showOrderValidationErrorDialog(
+                                                              dialogContext,
+                                                              '주소검색을 통해 정확한 배송주소를 선택해 주세요.',
+                                                            );
+
                                                             return;
                                                           }
 
@@ -2142,14 +2882,11 @@ class _CartScreenState extends State<CartScreen> {
                                                           ).hasMatch(
                                                             recipientPhone,
                                                           )) {
-                                                            ScaffoldMessenger.of(
-                                                              context,
-                                                            ).showSnackBar(
-                                                              const SnackBar(
-                                                                content: Text(
-                                                                  '⚠️ 받으시는 분의 휴대폰 번호를 정확히 입력해주세요.',
-                                                                ),
-                                                              ),
+                                                            // 153-12-7-13-9-6-5-2-5-13단계:
+                                                            // 휴대폰 번호 형식 오류 안내 즉시 표시
+                                                            await _showOrderValidationErrorDialog(
+                                                              dialogContext,
+                                                              '받으시는 분의 휴대폰 번호를 정확히 입력해 주세요.',
                                                             );
 
                                                             return;
@@ -2167,10 +2904,19 @@ class _CartScreenState extends State<CartScreen> {
                                                                   .text
                                                                   .trim();
 
+                                                          // 최종 주문에 사용할 배송주소 고정
                                                           final orderAddress =
-                                                              addressController
-                                                                  .text
-                                                                  .trim();
+                                                              selectedAddress
+                                                                  .deliveryAddress;
+                                                          final orderPostalCode =
+                                                              selectedAddress
+                                                                  .postalCode;
+                                                          final orderBaseAddress =
+                                                              selectedAddress
+                                                                  .baseAddress;
+                                                          final orderDetailAddress =
+                                                              selectedAddress
+                                                                  .detailAddress;
 
                                                           final orderMemo =
                                                               orderMemoController
@@ -2224,6 +2970,13 @@ class _CartScreenState extends State<CartScreen> {
                                                                     '최신 반찬 정보를 확인하지 못했어요.\n'
                                                                     '잠시 후 다시 시도해 주세요.';
                                                               });
+
+                                                              // 153-12-7-13-9-6-5-2-5-4단계:
+                                                              // 최종 상품 정보 조회 실패 안내 즉시 표시
+                                                              await _showOrderValidationErrorDialog(
+                                                                dialogContext,
+                                                                _finalOrderValidationError!,
+                                                              );
 
                                                               return;
                                                             }
@@ -2303,6 +3056,13 @@ class _CartScreenState extends State<CartScreen> {
                                                                         );
                                                               });
 
+                                                              // 153-12-7-13-9-6-5-2-5-5단계:
+                                                              // 상품 변경 및 주문 불가 사유 통합 팝업 표시
+                                                              await _showOrderValidationErrorDialog(
+                                                                dialogContext,
+                                                                _finalOrderValidationError!,
+                                                              );
+
                                                               return;
                                                             }
 
@@ -2341,6 +3101,13 @@ class _CartScreenState extends State<CartScreen> {
                                                                     '현재 주문 창을 닫고 다시 주문해 주세요.';
                                                               });
 
+                                                              // 153-12-7-13-9-6-5-2-5-6단계:
+                                                              // 로그인 인증정보 변경 안내 즉시 표시
+                                                              await _showOrderValidationErrorDialog(
+                                                                dialogContext,
+                                                                _finalOrderValidationError!,
+                                                              );
+
                                                               return;
                                                             }
 
@@ -2354,12 +3121,66 @@ class _CartScreenState extends State<CartScreen> {
                                                                     '장바구니 정보를 다시 확인해 주세요.';
                                                               });
 
+                                                              // 153-12-7-13-9-6-5-2-5-7단계:
+                                                              // 장바구니 주문 가능 조건 변경 안내 즉시 표시
+                                                              await _showOrderValidationErrorDialog(
+                                                                dialogContext,
+                                                                _finalOrderValidationError!,
+                                                              );
+
                                                               return;
                                                             }
 
-                                                            final total =
+                                                            // 고객 확인 이후 상품, 수량, 가격 변경 여부 확인
+                                                            if (!cartProvider
+                                                                .matchesConfirmedOrderItems(
+                                                                  confirmedOrderItems,
+                                                                )) {
+                                                              setDialogState(() {
+                                                                _finalOrderValidationError =
+                                                                    '주문 상품 또는 구매 옵션, 수량, 가격, '
+                                                                    '내용량, 개별 요청사항이 변경되었어요.\n'
+                                                                    '현재 주문 창을 닫고 장바구니를 다시 확인해 주세요.';
+                                                              });
+
+                                                              // 153-12-7-13-9-6-5-2-5-8단계:
+                                                              // 고객 확인 주문 정보 불일치 안내 즉시 표시
+                                                              await _showOrderValidationErrorDialog(
+                                                                dialogContext,
+                                                                _finalOrderValidationError!,
+                                                              );
+
+                                                              return;
+                                                            }
+
+                                                            // 153-12-7-13-11-7-4단계:
+                                                            // 고객이 확인한 주문금액과 현재 장바구니 금액 비교
+                                                            if (cartProvider
+                                                                        .productTotalPrice !=
+                                                                    confirmedProductTotalPrice ||
                                                                 cartProvider
-                                                                    .totalPrice;
+                                                                        .deliveryFee !=
+                                                                    confirmedDeliveryFee ||
+                                                                cartProvider
+                                                                        .finalTotalPrice !=
+                                                                    confirmedTotal) {
+                                                              setDialogState(() {
+                                                                _finalOrderValidationError =
+                                                                    '주문금액 또는 배송비가 변경되었어요.\n'
+                                                                    '현재 주문 창을 닫고 장바구니를 다시 확인해 주세요.';
+                                                              });
+
+                                                              await _showOrderValidationErrorDialog(
+                                                                dialogContext,
+                                                                _finalOrderValidationError!,
+                                                              );
+
+                                                              return;
+                                                            }
+
+                                                            // 고객이 최종 확인한 배송비 포함 입금금액 사용
+                                                            final total =
+                                                                confirmedTotal;
 
                                                             // 💥 [버그 박멸] 주소와 입금자를 정확하게 아규먼트로 바인딩하여 함수를 호출합니다!
 
@@ -2378,6 +3199,12 @@ class _CartScreenState extends State<CartScreen> {
                                                             isSuccess = await cartProvider.placeOrderFromCartWithDetails(
                                                               address:
                                                                   orderAddress,
+                                                              postalCode:
+                                                                  orderPostalCode,
+                                                              baseAddress:
+                                                                  orderBaseAddress,
+                                                              detailAddress:
+                                                                  orderDetailAddress,
                                                               depositor:
                                                                   orderDepositor,
                                                               recipientName:
@@ -2394,6 +3221,17 @@ class _CartScreenState extends State<CartScreen> {
                                                                   orderMemberId,
                                                               expectedOrderToken:
                                                                   finalOrderToken,
+                                                              confirmedItems:
+                                                                  confirmedOrderItems,
+
+                                                              // 153-12-7-13-11-7-4단계:
+                                                              // 고객이 최종 확인한 주문금액 전달
+                                                              expectedProductTotalPrice:
+                                                                  confirmedProductTotalPrice,
+                                                              expectedDeliveryFee:
+                                                                  confirmedDeliveryFee,
+                                                              expectedTotalPrice:
+                                                                  confirmedTotal,
                                                             );
 
                                                             // 비동기 주문 응답 이후 팝업 상태 확인
@@ -2419,6 +3257,14 @@ class _CartScreenState extends State<CartScreen> {
                                                                       recipientPhone,
                                                                   address:
                                                                       orderAddress,
+                                                                  postalCode:
+                                                                      orderPostalCode,
+                                                                  baseAddress:
+                                                                      orderBaseAddress,
+                                                                  detailAddress:
+                                                                      orderDetailAddress,
+                                                                  orderMemberId:
+                                                                      orderMemberId,
                                                                 );
                                                               } catch (error) {
                                                                 debugPrint(
@@ -2463,12 +3309,28 @@ class _CartScreenState extends State<CartScreen> {
                                                               );
 
                                                               setDialogState(() {
-                                                                _finalOrderValidationError =
-                                                                    '주문 접수가 정상적으로 완료되었는지 '
-                                                                    '확인하지 못했어요.\n\n'
-                                                                    '중복 주문을 방지하기 위해 '
-                                                                    '다시 주문하기 전에 주문내역을 확인해 주세요.';
+                                                                if (cartProvider
+                                                                    .isOrderSubmissionUnknown) {
+                                                                  _finalOrderValidationError =
+                                                                      '주문 접수가 정상적으로 완료되었는지 '
+                                                                      '확인하지 못했어요.\n\n'
+                                                                      '중복 주문을 방지하기 위해 '
+                                                                      '다시 주문하기 전에 주문내역을 확인해 주세요.';
+                                                                } else {
+                                                                  _finalOrderValidationError =
+                                                                      cartProvider
+                                                                          .lastOrderError ??
+                                                                      '주문을 진행할 수 없어요.\n'
+                                                                          '로그인 상태와 장바구니 내용을 다시 확인해 주세요.';
+                                                                }
                                                               });
+
+                                                              // 153-12-7-13-9-6-5-2-5-9단계:
+                                                              // 실제 주문 요청 실패 및 접수 여부 불명확 안내
+                                                              await _showOrderValidationErrorDialog(
+                                                                dialogContext,
+                                                                _finalOrderValidationError!,
+                                                              );
                                                             }
                                                           } finally {
                                                             // 153-12-7-13-9-6-5-8-3-4-1단계:
@@ -2553,13 +3415,16 @@ class _CartScreenState extends State<CartScreen> {
                                       // 팝업 종료 애니메이션 및 Route 제거 완료 대기
                                       await deliveryDialogRoute.completed;
                                     } finally {
-                                      addressController.dispose();
+                                      postalCodeController.dispose();
+                                      baseAddressController.dispose();
+                                      detailAddressController.dispose();
+
                                       depositorController.dispose();
                                       recipientNameController.dispose();
                                       recipientPhoneController.dispose();
                                       orderMemoController.dispose();
 
-                                      debugPrint('✅ 배송정보 입력 컨트롤러 5개 해제 완료');
+                                      debugPrint('✅ 배송정보 입력 컨트롤러 7개 해제 완료');
                                     }
 
                                     // 153-12-7-13-9-6-5-8-3-4-5-2-4-3단계:
@@ -2626,16 +3491,20 @@ class _CartScreenState extends State<CartScreen> {
 
                               const SizedBox(width: 10),
 
-                              Text(
-                                cartProvider.isRefreshingCart
-                                    ? '반찬 정보 확인 중'
-                                    : '주문하기',
-                                style: const TextStyle(
-                                  fontSize: 17,
-                                  fontWeight: FontWeight.bold,
+                              Flexible(
+                                child: Text(
+                                  cartProvider.isRefreshingCart
+                                      ? '반찬 정보 확인 중'
+                                      : !cartProvider.canPlaceOrder
+                                      ? '주문하기'
+                                      : '${_formatCartNoticePrice(cartProvider.finalTotalPrice)}원 주문하기',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.bold,
+                                  ),
                                 ),
                               ),
-
                               const SizedBox(width: 10),
 
                               const Icon(Icons.arrow_forward_rounded, size: 19),

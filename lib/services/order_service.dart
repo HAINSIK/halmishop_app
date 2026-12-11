@@ -43,6 +43,15 @@ class OrderService {
   // 현재 주문 처리 상태 조회
   OrderSubmissionStatus get submissionStatus => _submissionStatus;
 
+  // 153-12-7-13-9-6-3-6단계:
+  // 새로운 주문 시도 전 이전 주문 결과 초기화
+  void resetSubmissionState() {
+    if (isSubmittingOrder) return;
+
+    lastOrderError = null;
+    _submissionStatus = OrderSubmissionStatus.idle;
+  }
+
   // 실제 주문 처리 진행 여부
   bool get isSubmittingOrder =>
       _submissionStatus == OrderSubmissionStatus.processing;

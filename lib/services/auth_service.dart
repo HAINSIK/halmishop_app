@@ -10,6 +10,25 @@ import 'api_config.dart';
 class AuthService {
   String get baseUrl => '${ApiConfig.baseUrl}/api/members';
 
+  // 5-7-4-1단계:
+  // 인증정보 저장·갱신·삭제 공통 대기열
+  static Future<void> _pendingAuthOperation = Future<void>.value();
+
+  // 인증정보 변경 작업 순차 실행
+  static Future<T> _queueAuthOperation<T>(Future<T> Function() operation) {
+    final operationTask = _pendingAuthOperation.then<T>((_) => operation());
+
+    // 작업 실패 여부와 관계없이 다음 인증 작업 실행 허용
+    _pendingAuthOperation = operationTask.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('⚠️ 인증정보 변경 작업 실패: ${error.runtimeType}');
+      },
+    );
+
+    return operationTask;
+  }
+
   // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-2-2단계:
   // JWT Payload에서 회원번호 추출
   // 클라이언트 회원정보 일치 확인 전용
@@ -268,54 +287,57 @@ class AuthService {
       debugPrint('✅ 로그인 응답 회원번호와 JWT 일치 확인');
 
       // 로그인 인증정보 저장 및 저장 실패 보호
-      final prefs = await SharedPreferences.getInstance();
+      return await _queueAuthOperation<bool>(() async {
+        final prefs = await SharedPreferences.getInstance();
 
-      try {
-        // 이전 JWT를 먼저 제거하여 불완전한 인증정보 사용 방지
-        final tokenRemoved = await prefs.remove('jwt_token');
-
-        if (!tokenRemoved) {
-          throw StateError('이전 JWT 제거 실패');
-        }
-
-        final memberIdSaved = await prefs.setString('member_id', memberId);
-
-        final memberRoleSaved = await prefs.setString('member_role', role);
-
-        final memberNameSaved = await prefs.setString(
-          'member_name',
-          data['name']?.toString() ?? '',
-        );
-
-        if (!memberIdSaved || !memberRoleSaved || !memberNameSaved) {
-          throw StateError('로그인 회원정보 저장 실패');
-        }
-
-        // 회원정보 저장이 완료된 후 JWT 저장
-        final tokenSaved = await prefs.setString('jwt_token', token);
-
-        if (!tokenSaved) {
-          throw StateError('로그인 JWT 저장 실패');
-        }
-
-        debugPrint('✅ 로그인 인증정보 저장 완료');
-
-        return true;
-      } catch (error) {
-        debugPrint('⚠️ 로그인 인증정보 저장 실패: ${error.runtimeType}');
-
-        // 불완전하게 저장된 로그인 인증정보 정리
         try {
-          await logout();
-        } catch (cleanupError) {
-          debugPrint(
-            '⚠️ 로그인 인증정보 정리 실패: '
-            '${cleanupError.runtimeType}',
-          );
-        }
+          // 이전 JWT를 먼저 제거하여 불완전한 인증정보 사용 방지
+          final tokenRemoved = await prefs.remove('jwt_token');
 
-        return false;
-      }
+          if (!tokenRemoved) {
+            throw StateError('이전 JWT 제거 실패');
+          }
+
+          final memberIdSaved = await prefs.setString('member_id', memberId);
+
+          final memberRoleSaved = await prefs.setString('member_role', role);
+
+          final memberNameSaved = await prefs.setString(
+            'member_name',
+            data['name']?.toString() ?? '',
+          );
+
+          if (!memberIdSaved || !memberRoleSaved || !memberNameSaved) {
+            throw StateError('로그인 회원정보 저장 실패');
+          }
+
+          // 회원정보 저장이 완료된 후 JWT 저장
+          final tokenSaved = await prefs.setString('jwt_token', token);
+
+          if (!tokenSaved) {
+            throw StateError('로그인 JWT 저장 실패');
+          }
+
+          debugPrint('✅ 로그인 인증정보 저장 완료');
+
+          return true;
+        } catch (error) {
+          debugPrint('⚠️ 로그인 인증정보 저장 실패: ${error.runtimeType}');
+
+          // 불완전하게 저장된 로그인 인증정보 정리
+          // 이미 대기열 내부이므로 내부 정리 함수 직접 호출
+          try {
+            await _clearAuthInfo();
+          } catch (cleanupError) {
+            debugPrint(
+              '⚠️ 로그인 인증정보 정리 실패: '
+              '${cleanupError.runtimeType}',
+            );
+          }
+
+          return false;
+        }
+      });
     } catch (e) {
       debugPrint('로그인 통신 오류: $e');
       return false;
@@ -375,20 +397,33 @@ class AuthService {
     return true;
   }
 
-  // JWT 인증 확인 및 회원정보 변경 충돌 보호
-  Future<int?> checkSavedTokenStatus() async {
+  // 5-7-4-3단계:
+  // JWT 인증 확인 및 회원정보 갱신 충돌 보호
+  Future<int?> checkSavedTokenStatus({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
 
-      // 인증 확인 시작 시점의 로그인 정보 확보
-      final token = prefs.getString('jwt_token');
-      final savedMemberId = prefs.getString('member_id');
+      // 현재 저장된 로그인 정보 확보
+      final currentToken = prefs.getString('jwt_token');
+      final currentMemberId = prefs.getString('member_id');
 
-      if (token == null ||
-          token.isEmpty ||
-          savedMemberId == null ||
-          savedMemberId.isEmpty) {
-        debugPrint('⚠️ 저장된 로그인 인증정보가 없습니다.');
+      // 서버 인증 요청에 사용할 회원번호 및 JWT 고정
+      final token = expectedToken;
+      final savedMemberId = expectedMemberId;
+
+      // 서버 인증 요청 전 현재 로그인 정보 일치 확인
+      if (currentToken != token || currentMemberId != savedMemberId) {
+        debugPrint('⚠️ 서버 인증 요청 전 로그인 정보 변경');
+        return null;
+      }
+
+      // 서버 인증 요청 정보 형식 확인
+      if (token.trim().isEmpty ||
+          !RegExp(r'^[1-9][0-9]*$').hasMatch(savedMemberId)) {
+        debugPrint('⚠️ 서버 인증 요청 정보 누락 또는 형식 오류');
         return null;
       }
 
@@ -400,6 +435,7 @@ class AuthService {
         return 401;
       }
 
+      // 서버 통신은 공통 대기열 외부에서 진행
       final response = await http
           .get(
             Uri.parse('$baseUrl/auth-check'),
@@ -409,78 +445,265 @@ class AuthService {
 
       debugPrint('JWT 인증 확인 HTTP 상태: ${response.statusCode}');
 
-      // 서버 응답 대기 중 로그인 정보 변경 여부 확인
-      if (prefs.getString('jwt_token') != token ||
-          prefs.getString('member_id') != savedMemberId) {
-        debugPrint('⚠️ JWT 인증 확인 중 로그인 정보 변경');
-        return null;
-      }
-
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> data = jsonDecode(
-          utf8.decode(response.bodyBytes),
-        );
-
-        final memberId = data['memberId']?.toString() ?? '';
-        final memberName = data['name']?.toString() ?? '';
-        final memberRole = data['role']?.toString() ?? 'CUSTOMER';
-
-        // 서버 응답 회원번호와 기존 인증정보 비교
-        if (memberId != savedMemberId || memberId != tokenMemberId) {
-          debugPrint('⚠️ JWT 인증 응답 회원번호 불일치');
-          return 401;
-        }
-
-        // 회원번호는 이미 일치하므로 다시 저장하지 않음
-        // 회원 이름과 권한 정보만 갱신
-        final memberNameSaved = await prefs.setString(
-          'member_name',
-          memberName,
-        );
-
-        // 회원정보 저장 중 로그인 변경 여부 확인
+      // 서버 응답 처리 및 회원정보 갱신 순차 실행
+      return await _queueAuthOperation<int?>(() async {
+        // 대기열 진입 후 현재 인증정보 다시 확인
         if (prefs.getString('jwt_token') != token ||
             prefs.getString('member_id') != savedMemberId) {
-          debugPrint('⚠️ 회원정보 갱신 중 로그인 정보 변경');
+          debugPrint('⚠️ JWT 인증 확인 중 로그인 정보 변경');
           return null;
         }
 
-        final memberRoleSaved = await prefs.setString(
-          'member_role',
-          memberRole,
-        );
+        if (response.statusCode == 200) {
+          final Map<String, dynamic> data = jsonDecode(
+            utf8.decode(response.bodyBytes),
+          );
 
-        if (!memberNameSaved || !memberRoleSaved) {
-          debugPrint('⚠️ 인증 확인 후 회원정보 저장 실패');
-          return null;
+          final memberId = data['memberId']?.toString() ?? '';
+          final memberName = data['name']?.toString() ?? '';
+          final memberRole = data['role']?.toString() ?? 'CUSTOMER';
+
+          // 서버 응답 회원번호와 기존 인증정보 비교
+          if (memberId != savedMemberId || memberId != tokenMemberId) {
+            debugPrint('⚠️ JWT 인증 응답 회원번호 불일치');
+            return 401;
+          }
+
+          // 회원 이름 갱신
+          final memberNameSaved = await prefs.setString(
+            'member_name',
+            memberName,
+          );
+
+          // 회원정보 갱신 중 인증정보 변경 확인
+          if (prefs.getString('jwt_token') != token ||
+              prefs.getString('member_id') != savedMemberId) {
+            debugPrint('⚠️ 회원정보 갱신 중 로그인 정보 변경');
+            return null;
+          }
+
+          // 회원 권한 갱신
+          final memberRoleSaved = await prefs.setString(
+            'member_role',
+            memberRole,
+          );
+
+          if (!memberNameSaved || !memberRoleSaved) {
+            debugPrint('⚠️ 인증 확인 후 회원정보 저장 실패');
+            return null;
+          }
+
+          // 최종 로그인 정보 일치 확인
+          if (prefs.getString('jwt_token') != token ||
+              prefs.getString('member_id') != savedMemberId) {
+            debugPrint('⚠️ 인증 확인 완료 전 로그인 정보 변경');
+            return null;
+          }
+
+          debugPrint('✅ JWT 인증 및 회원정보 갱신 완료');
         }
 
-        // 최종 로그인 정보 일치 확인
-        if (prefs.getString('jwt_token') != token ||
-            prefs.getString('member_id') != savedMemberId) {
-          debugPrint('⚠️ 인증 확인 완료 전 로그인 정보 변경');
-          return null;
-        }
-
-        debugPrint('✅ JWT 인증 및 회원정보 갱신 완료');
-      }
-
-      return response.statusCode;
+        return response.statusCode;
+      });
     } catch (error) {
       debugPrint('⚠️ JWT 인증 확인 오류: ${error.runtimeType}');
-
       return null;
     }
   }
 
-  // 로그인 인증정보 제거 및 제거 실패 보호
-  Future<void> logout() async {
+  // 5-7-4-4단계:
+  // 로그아웃 시작 회원 및 JWT 일치 확인 후 인증정보 제거
+  Future<bool> logoutIfSessionMatches({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    return await _queueAuthOperation<bool>(() async {
+      // 로그아웃 대상 회원번호 형식 확인
+      if (!RegExp(r'^[1-9][0-9]*$').hasMatch(expectedMemberId)) {
+        debugPrint('⚠️ 로그아웃 대상 회원번호 형식 오류');
+        return false;
+      }
+
+      // 로그아웃 대상 JWT 검증
+      if (expectedToken.isEmpty ||
+          extractMemberIdFromJwt(expectedToken) != expectedMemberId) {
+        debugPrint('⚠️ 로그아웃 대상 JWT 불일치');
+        return false;
+      }
+
+      final prefs = await SharedPreferences.getInstance();
+
+      final currentMemberId = prefs.getString('member_id');
+      final currentToken = prefs.getString('jwt_token');
+
+      // 로그아웃 시작 시점과 현재 인증정보 비교
+      if (currentMemberId != expectedMemberId ||
+          currentToken != expectedToken) {
+        debugPrint('⚠️ 로그아웃 처리 중 로그인 정보 변경');
+        return false;
+      }
+
+      // 공통 대기열 내부에서 인증정보 제거
+      await _clearAuthInfo();
+
+      debugPrint('✅ 로그아웃 대상 회원 인증정보 제거 완료');
+
+      return true;
+    });
+  }
+
+  // 5-7-4-7-2-3-4-2단계:
+  // 공통 인증 대기열 내부에서 로그아웃 복구 처리
+  Future<bool> recoverPendingLogout({
+    required String expectedMemberId,
+    required String expectedToken,
+    required bool Function() isSessionCurrent,
+  }) async {
+    return await _queueAuthOperation<bool>(() async {
+      // 복구 대상 회원 및 JWT 형식 확인
+      if (!RegExp(r'^[1-9][0-9]*$').hasMatch(expectedMemberId) ||
+          expectedToken.isEmpty ||
+          extractMemberIdFromJwt(expectedToken) != expectedMemberId ||
+          !isSessionCurrent()) {
+        return false;
+      }
+
+      final prefs = await SharedPreferences.getInstance();
+
+      // 공통 인증 대기열 내부에서 저장소 재조회
+      await prefs.reload();
+
+      if (!isSessionCurrent()) {
+        return false;
+      }
+
+      final currentMemberId = prefs.getString('member_id');
+      final currentToken = prefs.getString('jwt_token');
+
+      // 다른 회원의 인증정보 보호
+      if (currentMemberId != null && currentMemberId != expectedMemberId) {
+        return false;
+      }
+
+      // 새로운 JWT 보호
+      if (currentToken != null &&
+          (currentToken != expectedToken ||
+              currentMemberId != expectedMemberId)) {
+        return false;
+      }
+
+      // 기존 인증정보 및 일부 남은 인증정보 정리
+      await _clearAuthInfo();
+
+      // 실제 삭제 결과 재확인
+      await prefs.reload();
+
+      if (!isSessionCurrent()) {
+        return false;
+      }
+
+      return prefs.getString('jwt_token') == null &&
+          prefs.getString('member_id') == null &&
+          prefs.getString('member_role') == null &&
+          prefs.getString('member_name') == null;
+    });
+  }
+
+  // 5-7-4-7-2-1-4-1단계:
+  // 손상되거나 불완전한 로그인 인증정보 정리
+  Future<bool> recoverInvalidAuthInfo({String? expectedMemberId}) async {
+    return await _queueAuthOperation<bool>(() async {
+      final prefs = await SharedPreferences.getInstance();
+
+      // 실제 저장된 인증정보 다시 확인
+      await prefs.reload();
+
+      final memberId = prefs.getString('member_id');
+      final token = prefs.getString('jwt_token');
+      final memberRole = prefs.getString('member_role');
+      final memberName = prefs.getString('member_name');
+
+      // 로그아웃 복구 대상 회원 지정 보호
+      if (expectedMemberId != null) {
+        // 복구 대상 회원번호 형식 확인
+        if (!RegExp(r'^[1-9][0-9]*$').hasMatch(expectedMemberId)) {
+          return false;
+        }
+
+        // 새로운 JWT 또는 삭제되지 않은 JWT 보호
+        if (token != null) {
+          debugPrint('⚠️ JWT 존재: 로그아웃 복구 중단');
+
+          return false;
+        }
+
+        // 다른 회원의 인증정보 삭제 방지
+        if (memberId != null && memberId != expectedMemberId) {
+          debugPrint('⚠️ 복구 대상 회원 불일치');
+
+          return false;
+        }
+      }
+
+      // 저장된 인증정보가 전혀 없는 경우
+      if (memberId == null &&
+          token == null &&
+          memberRole == null &&
+          memberName == null) {
+        return true;
+      }
+
+      // 회원번호 형식 확인
+      final hasValidMemberId =
+          memberId != null && RegExp(r'^[1-9][0-9]*$').hasMatch(memberId);
+
+      // JWT 구조 및 회원번호 일치 확인
+      final hasMatchingToken =
+          token != null &&
+          token.isNotEmpty &&
+          extractMemberIdFromJwt(token) == memberId;
+
+      // 정상적인 형식의 인증정보는 삭제하지 않음
+      if (hasValidMemberId && hasMatchingToken) {
+        debugPrint('⚠️ 정상 형식의 인증정보 감지: 복구 삭제 중단');
+
+        return false;
+      }
+
+      debugPrint('⚠️ 손상 또는 불완전 인증정보 감지');
+
+      // 공통 대기열 내부에서 인증정보만 정리
+      await _clearAuthInfo();
+
+      debugPrint('✅ 손상된 로그인 인증정보 정리 완료');
+
+      return true;
+    });
+  }
+
+  // 5-7-4-7-2-3-1단계:
+  // JWT 우선 제거 및 인증정보 일부 삭제 실패 보호
+  Future<void> _clearAuthInfo() async {
     final prefs = await SharedPreferences.getInstance();
 
+    // JWT를 가장 먼저 제거
+    try {
+      final tokenRemoved = await prefs.remove('jwt_token');
+
+      if (!tokenRemoved) {
+        throw StateError('JWT 제거 실패');
+      }
+    } catch (error) {
+      debugPrint('⚠️ JWT 제거 실패: ${error.runtimeType}');
+
+      // JWT 제거 실패 시 나머지 회원정보 삭제 중단
+      rethrow;
+    }
+
+    // JWT 제거 성공 후 나머지 회원정보 정리
     final failedKeys = <String>[];
 
-    // JWT를 우선 제거하고 나머지 회원정보 정리
-    const authKeys = ['jwt_token', 'member_id', 'member_role', 'member_name'];
+    const authKeys = ['member_id', 'member_role', 'member_name'];
 
     for (final key in authKeys) {
       try {
@@ -499,7 +722,7 @@ class AuthService {
       }
     }
 
-    // 인증정보 제거 실패 여부 확인
+    // 인증정보 일부 삭제 실패 확인
     if (failedKeys.isNotEmpty) {
       debugPrint('⚠️ 인증정보 제거 실패: ${failedKeys.join(', ')}');
 

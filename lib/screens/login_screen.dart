@@ -27,6 +27,14 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _isLoading = false;
   bool _isPasswordVisible = false;
 
+  // 로그인 화면 종료 시 입력 컨트롤러 해제
+  @override
+  void dispose() {
+    _phoneController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
   // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-5-2-2-1단계:
   // 일반 로그인 중복 실행 및 장바구니 복원 실패 보호
   void _handleLogin() async {
@@ -56,21 +64,88 @@ class _LoginScreenState extends State<LoginScreen> {
         return;
       }
 
-      // 이전 회원의 장바구니 초기화
-      final cartProvider = context.read<CartProvider>();
+      // 5-7-4-7-2-2-1단계:
+      // 일반 로그인 서버 인증 및 회원별 인증정보 보호
 
-      cartProvider.clearCartForAccountChange();
-      // 장바구니 복원 전 서버 로그인 인증 확인
-      final authStatus = await _authService.checkSavedTokenStatus();
+      // 서버 인증 요청 전 로그인 회원번호 확보
+      final memberId = await AuthService.captureOrderMemberId();
 
       if (!mounted) return;
 
-      // 정상 인증이 아니면 장바구니 복원 및 메인 화면 이동 차단
+      if (memberId == null) {
+        throw StateError('로그인 회원번호 확인 실패');
+      }
+
+      // 서버 인증 요청 전 JWT 확보
+      final token = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted) return;
+
+      if (token == null) {
+        throw StateError('로그인 인증정보 확인 실패');
+      }
+
+      // 확보한 회원번호 및 JWT로 서버 인증 요청
+      final authStatus = await _authService.checkSavedTokenStatus(
+        expectedMemberId: memberId,
+        expectedToken: token,
+      );
+
+      if (!mounted) return;
+
+      // 서버 인증 응답 후 로그인 인증정보 재확인
+      final verifiedToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted) return;
+
+      // 서버 인증 중 로그인 정보 변경 보호
+      if (verifiedToken == null || verifiedToken != token) {
+        debugPrint('⚠️ 일반 로그인 서버 인증 중 인증정보 변경');
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              '로그인 정보가 변경되었어요.\n'
+              '다시 로그인해 주세요.',
+            ),
+            backgroundColor: Color(0xFF80501F),
+            duration: Duration(seconds: 4),
+          ),
+        );
+
+        return;
+      }
+
+      // 정상 인증이 아니면 장바구니 복원 및 화면 이동 차단
       if (authStatus != 200) {
         if (authStatus == 401 || authStatus == 403) {
-          await _authService.logout();
+          // 서버 인증을 요청했던 회원의 인증정보만 삭제
+          final loggedOut = await _authService.logoutIfSessionMatches(
+            expectedMemberId: memberId,
+            expectedToken: token,
+          );
 
           if (!mounted) return;
+
+          if (!loggedOut) {
+            throw StateError('로그인 인증정보 삭제 중단');
+          }
+
+          // 인증정보 삭제 후 새로운 로그인 여부 확인
+          final hasNewLogin = await _authService.hasSavedLogin();
+
+          if (!mounted) return;
+
+          if (hasNewLogin) {
+            throw StateError('새로운 로그인 인증정보 감지');
+          }
+
+          // 인증정보 삭제 성공 후 메모리 장바구니 초기화
+          context.read<CartProvider>().clearCartForAccountChange();
         }
 
         ScaffoldMessenger.of(context).showSnackBar(
@@ -92,25 +167,10 @@ class _LoginScreenState extends State<LoginScreen> {
 
       debugPrint('✅ 일반 로그인: 서버 인증 확인 완료');
 
-      // 장바구니 복원 시작 회원번호 확보
-      final memberId = await AuthService.captureOrderMemberId();
+      // 서버 인증 성공 후 장바구니 초기화
+      final cartProvider = context.read<CartProvider>();
 
-      if (!mounted) return;
-
-      if (memberId == null) {
-        throw StateError('로그인 회원번호 확인 실패');
-      }
-
-      // 장바구니 복원 시작 JWT 확보
-      final token = await AuthService.captureOrderToken(
-        expectedMemberId: memberId,
-      );
-
-      if (!mounted) return;
-
-      if (token == null) {
-        throw StateError('로그인 인증정보 확인 실패');
-      }
+      cartProvider.clearCartForAccountChange();
 
       // 현재 로그인한 회원의 장바구니 복원
       final restored = await cartProvider.restoreCart();
@@ -163,8 +223,37 @@ class _LoginScreenState extends State<LoginScreen> {
 
       debugPrint('✅ 일반 로그인: 장바구니 복원 완료');
 
-      // 로그인 성공 후 FCM 토큰 등록
-      NotificationService.registerToken();
+      // 5-7-4-7-3-6-2-3-5-5-4-10-2단계:
+      // 정상 인증 및 장바구니 복원 완료 후
+      // FCM 복구 상태 정리와 새로운 세션 활성화를 통합 처리
+      final fcmSessionActivated =
+          await NotificationService.activateAuthenticatedFcmSession(
+            expectedMemberId: memberId,
+            expectedToken: token,
+          );
+
+      if (!mounted) return;
+
+      // FCM 세션 활성화 과정에서 인증정보 변경 여부 확인
+      final fcmCurrentToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted) return;
+
+      if (fcmCurrentToken == null || fcmCurrentToken != token) {
+        throw StateError('FCM 세션 활성화 중 로그인 인증정보 변경');
+      }
+
+      // 정상 활성화된 세션만 FCM 등록
+      if (fcmSessionActivated) {
+        NotificationService.registerToken(
+          expectedMemberId: memberId,
+          expectedToken: token,
+        );
+      } else {
+        debugPrint('⚠️ 일반 로그인: FCM 세션 활성화 실패');
+      }
 
       if (!mounted) return;
 

@@ -49,6 +49,96 @@ class ProductOptionService {
     return _fetchOptions('$baseUrl/$productId/options');
   }
 
+  // 153-12-7-13-10-3-4단계:
+  // 고객 장바구니 구매 옵션 상태 일괄 조회
+  Future<List<ProductOption>> fetchCartOptions(Iterable<int> productIds) async {
+    final uniqueProductIds = productIds.toSet().toList();
+
+    // 빈 장바구니는 서버 요청 생략
+    if (uniqueProductIds.isEmpty) {
+      return [];
+    }
+
+    // 잘못된 상품 ID 차단
+    if (uniqueProductIds.any((id) => id <= 0)) {
+      throw const ProductOptionException('올바른 상품 ID를 입력해주세요.');
+    }
+
+    try {
+      final headers = await buildAuthHeaders();
+      final uri = Uri.parse('$baseUrl/options/cart');
+
+      final List<ProductOption> options = [];
+      final Set<int> receivedOptionIds = {};
+
+      // 서버의 최대 200개 조회 제한에 맞춰 분할 요청
+      for (int i = 0; i < uniqueProductIds.length; i += 200) {
+        final batch = uniqueProductIds.skip(i).take(200).toList();
+        final batchIds = batch.toSet();
+
+        final body = jsonEncode({'productIds': batch});
+
+        final response =
+            await (_client?.post(uri, headers: headers, body: body) ??
+                    http.post(uri, headers: headers, body: body))
+                .timeout(const Duration(seconds: 15));
+
+        final responseBody = utf8.decode(response.bodyBytes);
+
+        if (response.statusCode != 200) {
+          String message = '장바구니 구매 옵션을 불러오지 못했습니다.';
+
+          try {
+            final errorData = jsonDecode(responseBody);
+
+            if (errorData is Map && errorData['message'] is String) {
+              message = errorData['message'] as String;
+            }
+          } catch (_) {
+            // JSON 오류 응답이 아닌 경우 기본 메시지 사용
+          }
+
+          throw ProductOptionException(
+            message,
+            statusCode: response.statusCode,
+          );
+        }
+
+        final List<dynamic> data = jsonDecode(responseBody);
+
+        for (final item in data) {
+          final option = ProductOption.fromJson(item as Map<String, dynamic>);
+
+          // 잘못된 옵션 응답 및 중복 데이터 차단
+          if (option.id <= 0 ||
+              !batchIds.contains(option.productId) ||
+              option.regularPrice <= 0 ||
+              option.netWeight.trim().isEmpty ||
+              !receivedOptionIds.add(option.id)) {
+            throw const ProductOptionException('장바구니 구매 옵션 데이터가 올바르지 않습니다.');
+          }
+
+          options.add(option);
+        }
+      }
+
+      // 모든 조회가 성공한 경우에만 결과 반환
+      return options;
+    } on ProductOptionException {
+      rethrow;
+    } on TimeoutException {
+      throw const ProductOptionException('서버 응답 시간이 초과되었습니다.');
+    } on http.ClientException {
+      throw const ProductOptionException('서버에 연결할 수 없습니다.');
+    } on FormatException {
+      throw const ProductOptionException('구매 옵션 응답 형식이 올바르지 않습니다.');
+    } on TypeError {
+      throw const ProductOptionException('구매 옵션 데이터 형식이 올바르지 않습니다.');
+    } catch (_) {
+      throw const ProductOptionException('장바구니 구매 옵션 조회 중 오류가 발생했습니다.');
+    }
+  }
+
   // 153-12-4-4-1단계: 관리자용 전체 판매 옵션 조회
   Future<List<ProductOption>> fetchAllOptions(int productId) async {
     return _fetchOptions('$baseUrl/$productId/options/admin');

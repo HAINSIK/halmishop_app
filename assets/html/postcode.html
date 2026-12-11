@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0">
+
+    <title>할미샵 주소검색</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        html, body {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #F8F4E9;
+            font-family: sans-serif;
+        }
+
+        #postcode {
+            width: 100%;
+            height: 100%;
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            width: 90%;
+            text-align: center;
+            color: #1F4D3A;
+            font-size: 15px;
+        }
+    </style>
+</head>
+
+<body>
+
+<div id="loading">
+    주소검색을 준비하고 있어요…
+</div>
+
+<div id="postcode"></div>
+
+<script>
+    let completed = false;
+
+    // Flutter로 검색 결과 전달
+    function sendToFlutter(payload) {
+        const message = JSON.stringify(payload);
+
+        // Android 및 iOS WebView
+        if (
+            window.AddressChannel &&
+            typeof window.AddressChannel.postMessage === 'function'
+        ) {
+            window.AddressChannel.postMessage(message);
+            return;
+        }
+
+        // Flutter Web
+        if (window.parent !== window) {
+            window.parent.postMessage(
+                message,
+                window.location.origin
+            );
+        }
+    }
+
+    // 주소검색 로딩 오류 처리
+    function showLoadError() {
+        if (completed) return;
+
+        document.getElementById('loading').textContent =
+            '주소검색을 불러오지 못했습니다. ' +
+            '창을 닫고 다시 시도해주세요.';
+
+        sendToFlutter({
+            type: 'error',
+            message: '주소검색을 불러오지 못했습니다.'
+        });
+    }
+
+    // 카카오 주소검색 실행
+    function startPostcode() {
+        if (
+            typeof daum === 'undefined' ||
+            typeof daum.Postcode !== 'function'
+        ) {
+            showLoadError();
+            return;
+        }
+
+        try {
+            new daum.Postcode({
+                oncomplete: function (data) {
+                    if (completed) return;
+
+                    const postalCode =
+                        (data.zonecode || '').trim();
+
+                    let baseAddress = '';
+
+                    if (data.userSelectedType === 'R') {
+                        baseAddress =
+                            data.roadAddress || data.address || '';
+                    } else {
+                        baseAddress =
+                            data.jibunAddress || data.address || '';
+                    }
+
+                    baseAddress = baseAddress.trim();
+
+                    if (
+                        !/^[0-9]{5}$/.test(postalCode) ||
+                        !baseAddress ||
+                        baseAddress.length > 150
+                    ) {
+                        sendToFlutter({
+                            type: 'error',
+                            message: '선택한 주소를 다시 확인해주세요.'
+                        });
+                        return;
+                    }
+
+                    completed = true;
+
+                    sendToFlutter({
+                        type: 'selected',
+                        postalCode: postalCode,
+                        baseAddress: baseAddress,
+                        detailAddress: ''
+                    });
+                },
+
+                width: '100%',
+                height: '100%'
+
+            }).embed(
+                document.getElementById('postcode'),
+                {
+                    autoClose: false
+                }
+            );
+
+            document.getElementById('loading').style.display =
+                'none';
+
+        } catch (error) {
+            showLoadError();
+        }
+    }
+</script>
+
+<script
+    src="https://t1.kakaocdn.net/mapjsapi/bundle/postcode/prod/postcode.v2.js"
+    onload="startPostcode()"
+    onerror="showLoadError()">
+</script>
+
+</body>
+</html>

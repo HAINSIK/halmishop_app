@@ -1208,56 +1208,59 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                             Navigator.pop(dialogContext);
 
                             try {
-                              // 로그아웃 대상 회원번호 확보
-                              final memberId =
-                                  await AuthService.captureOrderMemberId();
+                              final loggedOut = await cartProvider
+                                  .logoutWithCartSaved(
+                                    beforeLogout: (memberId, jwtToken) async {
+                                      // 로그아웃 대상 회원의 FCM 연결 해제 및 기기 토큰 삭제
+                                      final fcmReleased =
+                                          await NotificationService.unregisterAndDeleteToken(
+                                            expectedMemberId: memberId,
+                                            expectedToken: jwtToken,
+                                          );
 
+                                      if (!fcmReleased) {
+                                        debugPrint(
+                                          '⚠️ FCM 연결 해제 또는 기기 토큰 삭제 실패',
+                                        );
+                                      }
+                                    },
+                                  );
+                              // 5-7-4-6단계:
+                              // 로그아웃 중단 및 실패 고객 안내
                               if (!context.mounted) return;
 
-                              if (memberId == null) {
-                                throw StateError('로그아웃 회원번호 확인 실패');
-                              }
+                              if (!loggedOut) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      '로그아웃을 완료하지 못했어요.\n'
+                                      '잠시 후 다시 시도해 주세요.',
+                                    ),
+                                    backgroundColor: Color(0xFF80501F),
+                                    duration: Duration(seconds: 4),
+                                  ),
+                                );
 
-                              // 로그아웃 대상 회원의 장바구니 저장 완료 확인
-                              await cartProvider.waitForCartSave(
-                                storageKey: 'cart_member_$memberId',
-                              );
+                                return;
+                              }
                             } catch (e) {
+                              debugPrint('⚠️ 로그아웃 처리 실패: ${e.runtimeType}');
+
                               if (!context.mounted) return;
 
                               ScaffoldMessenger.of(context).showSnackBar(
                                 const SnackBar(
                                   content: Text(
-                                    '장바구니 저장에 실패했습니다. 잠시 후 다시 시도해주세요.',
+                                    '로그아웃 처리 중 문제가 발생했어요.\n'
+                                    '잠시 후 다시 시도해 주세요.',
                                   ),
+                                  backgroundColor: Color(0xFF80501F),
+                                  duration: Duration(seconds: 4),
                                 ),
                               );
+
                               return;
                             }
-
-                            if (!mounted) return;
-
-                            // 150-9-8-6: 로그인 정보 삭제 전에 FCM 토큰 연결 해제
-
-                            final fcmUnregistered =
-                                await NotificationService.unregisterToken();
-
-                            if (!fcmUnregistered) {
-                              debugPrint('FCM 토큰 해제 실패: 기기 토큰 삭제를 진행합니다.');
-                            }
-
-                            // 150-9-9-4: 로그아웃 시 Firebase 기기 토큰 삭제
-                            await NotificationService.deleteDeviceToken();
-
-                            if (!mounted) return;
-
-                            // 기존 로그인 정보 삭제
-                            await AuthService().logout();
-
-                            if (!context.mounted) return;
-
-                            // 화면에 남아 있는 장바구니 초기화
-                            cartProvider.clearCartForAccountChange();
 
                             // 로그인 화면으로 이동
                             Navigator.pushAndRemoveUntil(

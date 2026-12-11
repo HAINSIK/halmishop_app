@@ -67,7 +67,32 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
 
       if (!mounted) return;
 
+      // 5-7-4-7-3-6-2-3-5-5-4-10-5-1단계:
+      // 로그아웃 인증정보 복구 대기 중 자동 로그인 차단
+      if (NotificationService.isFcmLogoutRecoveryPending) {
+        debugPrint('⚠️ 로그아웃 복구 대기 중 자동 로그인 차단');
+
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (context) => const LoginScreen()),
+        );
+
+        return;
+      }
+
       final authService = AuthService();
+
+      // 5-7-4-7-2-1-4-2단계:
+      // 손상되거나 불완전한 로그인 인증정보 복구
+      final authInfoRecovered = await authService.recoverInvalidAuthInfo();
+
+      if (!mounted) return;
+
+      if (authInfoRecovered) {
+        debugPrint('✅ 저장된 인증정보 정리 확인 완료');
+      }
+
+      // 인증정보 복구 후 로그인 상태 확인
       final hasLogin = await authService.hasSavedLogin();
 
       if (!mounted) return;
@@ -86,40 +111,7 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
         return;
       }
 
-      final statusCode = await authService.checkSavedTokenStatus();
-
-      if (!mounted) return;
-
-      debugPrint('자동 로그인 서버 인증 결과: $statusCode');
-
-      // 인증 만료 또는 인증 거부
-      if (statusCode == 401 || statusCode == 403) {
-        debugPrint('자동 로그인 실패: JWT 인증 만료 또는 무효');
-
-        context.read<CartProvider>().clearCartForAccountChange();
-
-        await authService.logout();
-
-        if (!mounted) return;
-
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (context) => const LoginScreen()),
-        );
-
-        return;
-      }
-
-      // 정상 인증이 아닌 경우 재시도 안내
-      if (statusCode != 200) {
-        setState(() {
-          _connectionFailed = true;
-        });
-
-        return;
-      }
-
-      // 장바구니 복원 시작 회원번호 확보
+      // 서버 인증 요청 전 로그인 회원번호 확보
       final memberId = await AuthService.captureOrderMemberId();
 
       if (!mounted) return;
@@ -132,7 +124,7 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
         return;
       }
 
-      // 장바구니 복원 시작 JWT 확보
+      // 서버 인증 요청 전 JWT 확보
       final token = await AuthService.captureOrderToken(
         expectedMemberId: memberId,
       );
@@ -140,6 +132,94 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
       if (!mounted) return;
 
       if (token == null) {
+        setState(() {
+          _connectionFailed = true;
+        });
+
+        return;
+      }
+
+      // 서버 JWT 인증 확인
+      // 자동 로그인 시작 시 확보한 회원번호 및 JWT 직접 전달
+      final statusCode = await authService.checkSavedTokenStatus(
+        expectedMemberId: memberId,
+        expectedToken: token,
+      );
+
+      if (!mounted) return;
+
+      // 서버 인증 응답 후 로그인 회원 및 JWT 재확인
+      final verifiedToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted) return;
+
+      // 인증 요청 전후 로그인 정보 일치 확인
+      if (verifiedToken == null || verifiedToken != token) {
+        debugPrint('⚠️ 자동 로그인 서버 인증 중 로그인 정보 변경');
+
+        setState(() {
+          _connectionFailed = true;
+        });
+
+        return;
+      }
+
+      debugPrint('자동 로그인 서버 인증 결과: $statusCode');
+
+      // 5-7-4-7-2-1-3단계:
+      // 인증 만료 또는 인증 거부 시 대상 회원 인증정보만 삭제
+      if (statusCode == 401 || statusCode == 403) {
+        debugPrint('자동 로그인 실패: JWT 인증 만료 또는 무효');
+
+        // 서버 인증을 요청했던 회원 및 JWT 지정 삭제
+        final loggedOut = await authService.logoutIfSessionMatches(
+          expectedMemberId: memberId,
+          expectedToken: token,
+        );
+
+        if (!mounted) return;
+
+        // 인증정보 변경 또는 로그아웃 중단 보호
+        if (!loggedOut) {
+          debugPrint('⚠️ 자동 로그인 인증정보 삭제 중단');
+
+          setState(() {
+            _connectionFailed = true;
+          });
+
+          return;
+        }
+
+        // 인증정보 삭제 후 새로운 로그인 정보 확인
+        final hasNewLogin = await authService.hasSavedLogin();
+
+        if (!mounted) return;
+
+        if (hasNewLogin) {
+          debugPrint('⚠️ 자동 로그인 처리 중 새로운 로그인 감지');
+
+          setState(() {
+            _connectionFailed = true;
+          });
+
+          return;
+        }
+
+        // 인증정보 삭제 성공 후 메모리 장바구니 초기화
+        context.read<CartProvider>().clearCartForAccountChange();
+
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (context) => const LoginScreen()),
+        );
+
+        return;
+      }
+
+      // 정상 인증이 아닌 경우 재시도 안내
+      if (statusCode != 200) {
         setState(() {
           _connectionFailed = true;
         });
@@ -187,6 +267,38 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
       }
 
       debugPrint('✅ 자동 로그인 및 장바구니 복원 완료');
+
+      // 5-7-4-7-3-6-2-3-5-5-4-10-3단계:
+      // 정상 인증 및 장바구니 복원 완료 후
+      // FCM 복구 상태 정리와 새로운 세션 활성화를 통합 처리
+      final fcmSessionActivated =
+          await NotificationService.activateAuthenticatedFcmSession(
+            expectedMemberId: memberId,
+            expectedToken: token,
+          );
+
+      if (!mounted) return;
+
+      // FCM 세션 활성화 과정에서 인증정보 변경 여부 확인
+      final fcmCurrentToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted) return;
+
+      if (fcmCurrentToken == null || fcmCurrentToken != token) {
+        throw StateError('FCM 세션 활성화 중 로그인 인증정보 변경');
+      }
+
+      // 정상 활성화된 세션만 FCM 등록
+      if (fcmSessionActivated) {
+        NotificationService.registerToken(
+          expectedMemberId: memberId,
+          expectedToken: token,
+        );
+      } else {
+        debugPrint('⚠️ 자동 로그인: FCM 세션 활성화 실패');
+      }
 
       // 푸시 알림 클릭 여부 확인
       final bool openOrderTab = NotificationService.pendingOpenOrderTab;

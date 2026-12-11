@@ -3,13 +3,153 @@ import 'dart:convert';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
+
 import 'package:flutter/foundation.dart';
 
 import 'services/api_config.dart';
+import 'services/auth_service.dart';
 
 class NotificationService {
   static final FirebaseMessaging _messaging = FirebaseMessaging.instance;
+
+  // 5-7-4-7-3-3단계:
+  // FCM 등록·해제·삭제 작업 순차 실행
+  static Future<void> _pendingFcmOperation = Future<void>.value();
+
+  // 5-7-4-7-3-6-2-3-2-1단계:
+  // 로그아웃 대상 회원의 FCM 재등록 차단
+  static String? _blockedFcmMemberId;
+  static String? _blockedFcmJwtToken;
+
+  // 이전 세션에서 시작된 FCM 등록 요청 무효화
+  static int _fcmSessionVersion = 0;
+
+  // 5-7-4-7-3-6-2-4-2-1단계:
+  // 정상 활성화된 FCM 로그인 세션 정보 보관
+  static String? _activeFcmMemberId;
+  static String? _activeFcmJwtToken;
+
+  // 5-7-4-7-3-6-2-4-2-4-2단계:
+  // 로그아웃 중단 시 복구할 기존 활성 FCM 세션 정보
+  static String? _logoutPreviousFcmMemberId;
+  static String? _logoutPreviousFcmJwtToken;
+
+  // 5-7-4-7-3-6-2-4-3-2단계:
+  // FCM 자동 토큰 갱신 리스너 중복 등록 방지
+  static bool _isFcmTokenRefreshListenerRegistered = false;
+  // 5-7-4-7-3-6-2-3-5-2-1단계:
+  // 로그아웃 전체 진행 구간의 FCM 등록 및 세션 활성화 보호
+  static bool _isFcmLogoutInProgress = false;
+  // 5-7-4-7-3-6-2-3-5-5-2단계:
+  // 로그아웃 인증정보 복구 대기 중 FCM 재등록 보호
+  static bool _isFcmLogoutRecoveryPending = false;
+
+  // 5-7-4-7-3-6-2-3-5-5-3단계:
+  // FCM 인증정보 복구 대기 상태 확인
+  static bool get isFcmLogoutRecoveryPending => _isFcmLogoutRecoveryPending;
+
+  // 인증정보 복구 대기 상태 변경
+  static void setFcmLogoutRecoveryPending(bool pending) {
+    if (kIsWeb) {
+      return;
+    }
+
+    // 동일 상태 중복 변경 방지
+    if (_isFcmLogoutRecoveryPending == pending) {
+      return;
+    }
+
+    _isFcmLogoutRecoveryPending = pending;
+
+    // 복구 상태 변경 이전의 FCM 등록 요청 무효화
+    _fcmSessionVersion++;
+
+    if (pending) {
+      debugPrint('🔒 FCM 인증정보 복구 대기 잠금 활성화');
+    } else {
+      debugPrint('🔓 FCM 인증정보 복구 대기 잠금 해제');
+    }
+  }
+
+  // 5-7-4-7-3-6-2-3-5-2-2단계:
+  // FCM 로그아웃 진행 상태 확인
+  static bool get isFcmLogoutInProgress => _isFcmLogoutInProgress;
+
+  // 로그아웃 시작 및 이전 FCM 등록 요청 무효화
+  static bool beginFcmLogout() {
+    if (kIsWeb) {
+      return true;
+    }
+
+    // 중복 FCM 로그아웃 시작 차단
+    if (_isFcmLogoutInProgress) {
+      return false;
+    }
+
+    _isFcmLogoutInProgress = true;
+
+    // 이전 세션에서 시작된 FCM 등록 요청 무효화
+    _fcmSessionVersion++;
+
+    // 5-7-4-7-3-6-2-4-2-4-3단계:
+    // 로그아웃 중단 시 복구할 기존 활성 세션 보관
+    _logoutPreviousFcmMemberId = _activeFcmMemberId;
+    _logoutPreviousFcmJwtToken = _activeFcmJwtToken;
+
+    // 5-7-4-7-3-6-2-4-2-3단계:
+    // 로그아웃 시작 시 자동 토큰 갱신 대상 세션 초기화
+    _activeFcmMemberId = null;
+    _activeFcmJwtToken = null;
+
+    debugPrint('🔒 FCM 로그아웃 진행 잠금 활성화');
+
+    return true;
+  }
+
+  // 로그아웃 처리 종료 후 진행 잠금 해제
+  static void finishFcmLogout() {
+    if (kIsWeb || !_isFcmLogoutInProgress) {
+      return;
+    }
+
+    _fcmSessionVersion++;
+
+    _isFcmLogoutInProgress = false;
+
+    debugPrint('🔓 FCM 로그아웃 진행 잠금 해제');
+  }
+
+  // 5-7-4-7-3-6-2-4-2-4-4단계:
+  // 로그아웃 및 실패 복구 처리 종료 후 임시 세션 정보 초기화
+  static void clearPreviousFcmLogoutSession() {
+    _logoutPreviousFcmMemberId = null;
+    _logoutPreviousFcmJwtToken = null;
+  }
+
+  static Future<T> _queueFcmOperation<T>(Future<T> Function() operation) {
+    final operationTask = _pendingFcmOperation.then<T>((_) => operation());
+
+    _pendingFcmOperation = operationTask.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('⚠️ FCM 작업 오류: ${error.runtimeType}');
+      },
+    );
+
+    return operationTask;
+  }
+
+  // FCM 작업 대상 회원 및 JWT 일치 확인
+  static Future<bool> _isFcmSessionCurrent({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    final currentToken = await AuthService.captureOrderToken(
+      expectedMemberId: expectedMemberId,
+    );
+
+    return currentToken != null && currentToken == expectedToken;
+  }
 
   // 150-9-10-12: 푸시 알림 클릭으로 주문내역 이동 요청 여부
   static bool pendingOpenOrderTab = false;
@@ -55,6 +195,279 @@ class NotificationService {
 
       debugPrint('📦 주문내역 알림 이동 요청');
     }
+  }
+
+  // 5-7-4-7-3-6-2-3-2-2단계:
+  // 로그아웃 차단 상태 및 FCM 세션 버전 확인
+  static bool _isFcmRegistrationAllowed({
+    required String expectedMemberId,
+    required String expectedToken,
+    required int expectedSessionVersion,
+  }) {
+    // 5-7-4-7-3-6-2-3-5-5-4-1단계:
+    // 로그아웃 진행 및 인증정보 복구 대기 중 FCM 등록 차단
+    if (_isFcmLogoutInProgress || _isFcmLogoutRecoveryPending) {
+      return false;
+    }
+
+    // 이전 세션에서 시작된 등록 요청 차단
+    if (_fcmSessionVersion != expectedSessionVersion) {
+      return false;
+    }
+
+    // 로그아웃 대상 회원의 등록 요청 차단
+    if (_blockedFcmMemberId == expectedMemberId &&
+        _blockedFcmJwtToken == expectedToken) {
+      return false;
+    }
+
+    return true;
+  }
+
+  // 인증정보 및 FCM 등록 가능 여부 통합 검증
+  static Future<bool> _canRegisterFcmToken({
+    required String expectedMemberId,
+    required String expectedToken,
+    required int expectedSessionVersion,
+  }) async {
+    // 비동기 인증정보 확인 전 등록 가능 여부 검증
+    if (!_isFcmRegistrationAllowed(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+      expectedSessionVersion: expectedSessionVersion,
+    )) {
+      return false;
+    }
+
+    final isSessionCurrent = await _isFcmSessionCurrent(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    );
+
+    if (!isSessionCurrent) {
+      return false;
+    }
+
+    // 인증정보 확인 중 로그아웃이 시작되었는지 재검증
+    return _isFcmRegistrationAllowed(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+      expectedSessionVersion: expectedSessionVersion,
+    );
+  }
+
+  // 5-7-4-7-3-6-2-3-5-5-6-3단계:
+  // 로그아웃 중단 후 기존 로그인 회원의 FCM 등록 복구
+  static Future<void> restoreFcmAfterFailedLogout({
+    String? expectedMemberId,
+    String? expectedToken,
+    required bool Function() isCartSessionCurrent,
+  }) async {
+    if (kIsWeb) {
+      return;
+    }
+
+    // 5-7-4-7-3-6-2-4-3-3단계:
+    // 로그아웃 초기 중단 시 기존 활성 FCM 세션 사용
+    if (expectedMemberId == null && expectedToken == null) {
+      expectedMemberId = _logoutPreviousFcmMemberId;
+      expectedToken = _logoutPreviousFcmJwtToken;
+    }
+
+    // 복구 대상 인증정보가 불완전한 경우 복구 금지
+    if (expectedMemberId == null ||
+        expectedMemberId.isEmpty ||
+        expectedToken == null ||
+        expectedToken.isEmpty) {
+      return;
+    }
+
+    try {
+      // 로그아웃 진행 및 인증정보 복구 대기 중에는 복구 금지
+      if (_isFcmLogoutInProgress ||
+          _isFcmLogoutRecoveryPending ||
+          !isCartSessionCurrent()) {
+        return;
+      }
+
+      // 5-7-4-7-3-6-2-4-2-4-4단계:
+      // 로그아웃 시작 전 활성 세션 또는 FCM 연결 해제 대상 확인
+      final matchesPreviousSession =
+          _logoutPreviousFcmMemberId == expectedMemberId &&
+          _logoutPreviousFcmJwtToken == expectedToken;
+
+      final matchesBlockedSession =
+          _blockedFcmMemberId == expectedMemberId &&
+          _blockedFcmJwtToken == expectedToken;
+
+      if (!matchesPreviousSession && !matchesBlockedSession) {
+        return;
+      }
+
+      // 다른 회원의 FCM 등록 차단 정보 보호
+      if ((_blockedFcmMemberId != null || _blockedFcmJwtToken != null) &&
+          !matchesBlockedSession) {
+        return;
+      }
+
+      // 비동기 인증정보 확인 전 세션 버전 확보
+      final sessionVersion = _fcmSessionVersion;
+
+      final isSessionCurrent = await _isFcmSessionCurrent(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
+
+      // 5-7-4-7-3-6-2-4-2-4-4단계:
+      // 비동기 인증정보 확인 이후 복구 대상 세션 재확인
+      final stillMatchesPreviousSession =
+          _logoutPreviousFcmMemberId == expectedMemberId &&
+          _logoutPreviousFcmJwtToken == expectedToken;
+
+      final stillMatchesBlockedSession =
+          _blockedFcmMemberId == expectedMemberId &&
+          _blockedFcmJwtToken == expectedToken;
+
+      // 인증정보 확인 중 회원 변경 및 로그아웃 재시작 보호
+      if (!isSessionCurrent ||
+          !isCartSessionCurrent() ||
+          _isFcmLogoutInProgress ||
+          _isFcmLogoutRecoveryPending ||
+          _fcmSessionVersion != sessionVersion ||
+          (!stillMatchesPreviousSession && !stillMatchesBlockedSession) ||
+          ((_blockedFcmMemberId != null || _blockedFcmJwtToken != null) &&
+              !stillMatchesBlockedSession)) {
+        debugPrint('⚠️ 로그아웃 실패 후 FCM 복구 조건 불충족');
+        return;
+      }
+      // 이전 FCM 등록 요청 무효화
+      _fcmSessionVersion++;
+
+      // 현재 회원의 FCM 등록 차단 해제
+      _blockedFcmMemberId = null;
+      _blockedFcmJwtToken = null;
+
+      // 5-7-4-7-3-6-2-4-2-4-1단계:
+      // 로그아웃 실패 후 기존 회원의 활성 FCM 세션 복구
+      _activeFcmMemberId = expectedMemberId;
+      _activeFcmJwtToken = expectedToken;
+
+      debugPrint('🔄 로그아웃 실패 후 기존 회원 FCM 등록 복구 시도');
+
+      // 기존 회원 및 JWT로 FCM 토큰 재등록
+      await registerToken(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
+    } catch (error) {
+      debugPrint('⚠️ 로그아웃 실패 후 FCM 복구 오류: ${error.runtimeType}');
+    }
+  }
+
+  // 5-7-4-7-3-6-2-3-5-5-4-10-1단계:
+  // 정상 인증 세션의 FCM 복구 상태 정리 및 활성화 통합
+  static Future<bool> activateAuthenticatedFcmSession({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    if (kIsWeb) {
+      return true;
+    }
+
+    // 로그아웃 진행 중에는 새로운 FCM 세션 활성화 금지
+    if (_isFcmLogoutInProgress) {
+      return false;
+    }
+
+    // 인증정보 확인 전 FCM 세션 버전 확보
+    final sessionVersion = _fcmSessionVersion;
+
+    // 현재 로그인 회원 및 JWT 일치 여부 확인
+    final isSessionCurrent = await _isFcmSessionCurrent(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    );
+
+    if (!isSessionCurrent) {
+      return false;
+    }
+
+    // 비동기 인증 확인 중 로그아웃 및 세션 변경 보호
+    if (_isFcmLogoutInProgress || _fcmSessionVersion != sessionVersion) {
+      debugPrint('⚠️ FCM 통합 세션 활성화 중 세션 변경 감지');
+      return false;
+    }
+
+    // 아래 상태 변경은 추가 await 없이 연속 처리
+
+    // 이전 FCM 등록 요청 무효화
+    _fcmSessionVersion++;
+
+    // 이전 인증정보 복구 대기 잠금 해제
+    _isFcmLogoutRecoveryPending = false;
+
+    // 이전 회원별 FCM 등록 차단 정보 초기화
+    _blockedFcmMemberId = null;
+    _blockedFcmJwtToken = null;
+
+    // 5-7-4-7-3-6-2-4-2-2단계:
+    // 정상 인증이 완료된 회원의 FCM 활성 세션 정보 저장
+    _activeFcmMemberId = expectedMemberId;
+    _activeFcmJwtToken = expectedToken;
+
+    debugPrint('✅ FCM 복구 상태 정리 및 새로운 세션 활성화 완료');
+
+    return true;
+  }
+
+  // 5-7-4-7-3-6-2-4-3-2단계:
+  // 현재 로그인 회원의 FCM 토큰 자동 갱신
+  static void _registerFcmTokenRefreshListener() {
+    if (kIsWeb || _isFcmTokenRefreshListenerRegistered) {
+      return;
+    }
+
+    _messaging.onTokenRefresh.listen(
+      (String refreshedToken) async {
+        try {
+          // 로그아웃 및 인증정보 복구 진행 중 자동 등록 차단
+          if (_isFcmLogoutInProgress ||
+              _isFcmLogoutRecoveryPending ||
+              refreshedToken.isEmpty) {
+            return;
+          }
+
+          // 현재 활성 FCM 세션 확보
+          final memberId = _activeFcmMemberId;
+          final jwtToken = _activeFcmJwtToken;
+
+          // 활성 로그인 회원이 없는 경우 자동 등록 생략
+          if (memberId == null ||
+              memberId.isEmpty ||
+              jwtToken == null ||
+              jwtToken.isEmpty) {
+            return;
+          }
+
+          debugPrint('🔄 FCM 토큰 변경 감지: 자동 등록 시도');
+
+          // 기존 회원 검증 및 FCM 공통 대기열 재사용
+          await registerToken(
+            expectedMemberId: memberId,
+            expectedToken: jwtToken,
+          );
+        } catch (error) {
+          debugPrint('⚠️ FCM 자동 토큰 갱신 오류: ${error.runtimeType}');
+        }
+      },
+      onError: (Object error) {
+        debugPrint('⚠️ FCM 토큰 갱신 리스너 오류: ${error.runtimeType}');
+      },
+    );
+
+    _isFcmTokenRefreshListenerRegistered = true;
+
+    debugPrint('✅ FCM 자동 토큰 갱신 리스너 등록 완료');
   }
 
   // 알림 권한 요청 및 FCM 토큰 확인
@@ -186,25 +599,14 @@ class NotificationService {
         });
       }
 
-      // // 150-9-9-6: Firebase 토큰 자동 갱신 시 서버 재등록
-      // _messaging.onRegistered.listen((String newToken) async {
-      //   debugPrint('FCM 토큰 갱신 감지');
-
-      //   final prefs = await SharedPreferences.getInstance();
-      //   final jwtToken = prefs.getString('jwt_token');
-
-      //   if (jwtToken == null || jwtToken.isEmpty) {
-      //     debugPrint('FCM 토큰 갱신: 로그인 상태가 아니므로 등록 생략');
-      //     return;
-      //   }
-
-      //   await registerToken();
-      // });
+      // 5-7-4-7-3-6-2-4-3-2단계:
+      // FCM 자동 토큰 갱신 리스너 등록
+      _registerFcmTokenRefreshListener();
 
       String? token = await _messaging.getToken();
 
-      if (token != null) {
-        debugPrint('FCM 기기 토큰: $token');
+      if (token != null && token.isNotEmpty) {
+        debugPrint('✅ FCM 기기 토큰 확보 완료');
       } else {
         debugPrint('FCM 토큰을 가져오지 못했습니다.');
       }
@@ -213,119 +615,222 @@ class NotificationService {
     }
   }
 
-  // 로그인한 회원의 FCM 토큰을 서버에 등록
-  static Future<void> registerToken() async {
-    // 153-8-11-22-3단계: 웹에서는 FCM 토큰 등록 생략
+  // 5-7-4-7-3-4단계:
+  // 로그인 회원 검증 및 FCM 토큰 등록 순차 처리
+  static Future<void> registerToken({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
     if (kIsWeb) {
       debugPrint('웹 환경: FCM 토큰 등록 생략');
       return;
     }
 
     try {
-      final prefs = await SharedPreferences.getInstance();
+      // 로그인 과정에서 검증한 회원번호 및 JWT 사용
+      final memberId = expectedMemberId;
+      final jwtToken = expectedToken;
 
-      final jwtToken = prefs.getString('jwt_token');
+      // 5-7-4-7-3-6-2-3-2-3단계:
+      // FCM 등록 요청 시작 시점의 세션 버전 저장
+      final sessionVersion = _fcmSessionVersion;
 
-      if (jwtToken == null || jwtToken.isEmpty) {
-        debugPrint('FCM 등록 실패: 로그인 토큰이 없습니다.');
+      // FCM 등록 시작 전 인증정보 일치 확인
+      if (!await _canRegisterFcmToken(
+        expectedMemberId: memberId,
+        expectedToken: jwtToken,
+        expectedSessionVersion: sessionVersion,
+      )) {
+        debugPrint('⚠️ FCM 등록 실패: 인증정보 불일치');
         return;
       }
 
-      // TODO: 서버의 FID 등록 및 푸시 발송 방식 전환 후 제거
-      // ignore: deprecated_member_use
-      final fcmToken = await _messaging.getToken();
+      // FCM 공통 대기열에서 순차 실행
+      await _queueFcmOperation<void>(() async {
+        // 대기열 진입 후 회원 및 JWT 재확인
+        if (!await _canRegisterFcmToken(
+          expectedMemberId: memberId,
+          expectedToken: jwtToken,
+          expectedSessionVersion: sessionVersion,
+        )) {
+          debugPrint('⚠️ FCM 등록 대기 중 회원 변경');
+          return;
+        }
 
-      if (fcmToken == null || fcmToken.isEmpty) {
-        debugPrint('FCM 등록 실패: 기기 토큰이 없습니다.');
-        return;
-      }
+        // TODO: 서버의 FID 등록 및 푸시 발송 방식 전환 후 제거
+        // ignore: deprecated_member_use
+        final fcmToken = await _messaging.getToken();
 
-      final response = await http
-          .post(
-            Uri.parse('${ApiConfig.baseUrl}/api/members/fcm-token'),
-            headers: {
-              'Content-Type': 'application/json; charset=UTF-8',
-              'Authorization': 'Bearer $jwtToken',
-            },
-            body: jsonEncode({'fcmToken': fcmToken}),
-          )
-          .timeout(const Duration(seconds: 15));
+        if (fcmToken == null || fcmToken.isEmpty) {
+          debugPrint('⚠️ FCM 등록 실패: 기기 토큰 없음');
+          return;
+        }
 
-      if (response.statusCode == 200) {
-        debugPrint('FCM 토큰 서버 등록 성공');
-      } else {
-        debugPrint(
-          'FCM 토큰 등록 실패 '
-          '(${response.statusCode}): ${utf8.decode(response.bodyBytes)}',
-        );
-      }
-    } catch (e) {
-      debugPrint('FCM 토큰 서버 등록 오류: $e');
+        // 서버 요청 직전 회원 및 JWT 재확인
+        if (!await _canRegisterFcmToken(
+          expectedMemberId: memberId,
+          expectedToken: jwtToken,
+          expectedSessionVersion: sessionVersion,
+        )) {
+          debugPrint('⚠️ FCM 등록 요청 전 회원 변경');
+          return;
+        }
+
+        final response = await http
+            .post(
+              Uri.parse('${ApiConfig.baseUrl}/api/members/fcm-token'),
+              headers: {
+                'Content-Type': 'application/json; charset=UTF-8',
+                'Authorization': 'Bearer $jwtToken',
+              },
+              body: jsonEncode({'fcmToken': fcmToken}),
+            )
+            .timeout(const Duration(seconds: 15));
+
+        // 서버 응답 이후 회원 및 JWT 재확인
+        if (!await _canRegisterFcmToken(
+          expectedMemberId: memberId,
+          expectedToken: jwtToken,
+          expectedSessionVersion: sessionVersion,
+        )) {
+          debugPrint('⚠️ FCM 등록 응답 대기 중 회원 변경');
+          return;
+        }
+
+        if (response.statusCode == 200) {
+          debugPrint('✅ FCM 토큰 서버 등록 성공');
+        } else {
+          debugPrint('⚠️ FCM 토큰 등록 실패: ${response.statusCode}');
+        }
+      });
+    } catch (error) {
+      debugPrint('⚠️ FCM 토큰 서버 등록 오류: ${error.runtimeType}');
     }
   }
 
-  // 150-9-8-5: 로그아웃 시 서버의 FCM 토큰 연결 해제
-  static Future<bool> unregisterToken() async {
-    // 153-8-11-22-4단계: 웹에서는 FCM 토큰 연결 해제 생략
+  // 5-7-4-7-3-4-2단계:
+  // 로그아웃 대상 회원의 FCM 연결 해제 및 기기 토큰 삭제
+  static Future<bool> unregisterAndDeleteToken({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    // 웹 환경에서는 FCM 처리 생략
     if (kIsWeb) {
-      debugPrint('웹 환경: FCM 토큰 연결 해제 생략');
       return true;
     }
 
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final jwtToken = prefs.getString('jwt_token');
-
-      if (jwtToken == null || jwtToken.isEmpty) {
-        debugPrint('FCM 토큰 해제 건너뜀: 로그인 정보 없음');
+      // 5-7-4-7-3-6-2-3-2-4단계:
+      // 로그아웃 대상 회원 및 JWT 확인
+      if (!await _isFcmSessionCurrent(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      )) {
         return false;
       }
 
-      final fcmToken = await _messaging.getToken();
+      // FCM 등록 차단 활성화
+      _blockedFcmMemberId = expectedMemberId;
+      _blockedFcmJwtToken = expectedToken;
 
-      if (fcmToken == null || fcmToken.isEmpty) {
-        debugPrint('FCM 토큰 해제 건너뜀: 기기 토큰 없음');
-        return false;
-      }
+      // 이전에 시작된 FCM 등록 요청 무효화
+      _fcmSessionVersion++;
 
-      final response = await http
-          .post(
-            Uri.parse('${ApiConfig.baseUrl}/api/members/fcm-token/unregister'),
-            headers: {
-              'Content-Type': 'application/json; charset=UTF-8',
-              'Authorization': 'Bearer $jwtToken',
-            },
-            body: jsonEncode({'fcmToken': fcmToken}),
-          )
-          .timeout(const Duration(seconds: 10));
+      return await _queueFcmOperation<bool>(() async {
+        // 대기열 진입 후 회원 및 JWT 확인
+        if (!await _isFcmSessionCurrent(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        )) {
+          debugPrint('⚠️ FCM 해제 대기 중 회원 변경');
+          return false;
+        }
 
-      if (response.statusCode == 200) {
-        debugPrint('FCM 토큰 서버 연결 해제 성공');
-        return true;
-      }
+        final fcmToken = await _messaging.getToken();
 
-      debugPrint('FCM 토큰 해제 실패: ${response.statusCode}');
+        // 기기 토큰 조회 후 회원 재확인
+        if (!await _isFcmSessionCurrent(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        )) {
+          debugPrint('⚠️ FCM 해제 요청 전 회원 변경');
+          return false;
+        }
+
+        bool serverUnregistered = false;
+
+        // 서버의 FCM 토큰 연결 해제
+        if (fcmToken != null && fcmToken.isNotEmpty) {
+          try {
+            final response = await http
+                .post(
+                  Uri.parse(
+                    '${ApiConfig.baseUrl}/api/members/fcm-token/unregister',
+                  ),
+                  headers: {
+                    'Content-Type': 'application/json; charset=UTF-8',
+                    'Authorization': 'Bearer $expectedToken',
+                  },
+                  body: jsonEncode({'fcmToken': fcmToken}),
+                )
+                .timeout(const Duration(seconds: 10));
+
+            serverUnregistered = response.statusCode == 200;
+
+            debugPrint(
+              'FCM 서버 연결 해제 결과: '
+              '${response.statusCode}',
+            );
+          } catch (error) {
+            debugPrint(
+              '⚠️ FCM 서버 연결 해제 오류: '
+              '${error.runtimeType}',
+            );
+          }
+        }
+
+        // 기기 토큰 삭제 직전 회원 및 JWT 재확인
+        if (!await _isFcmSessionCurrent(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        )) {
+          debugPrint('⚠️ FCM 기기 토큰 삭제 전 회원 변경');
+          return false;
+        }
+
+        bool deviceTokenDeleted = false;
+
+        try {
+          await _messaging.deleteToken();
+
+          deviceTokenDeleted = true;
+
+          debugPrint('✅ FCM 기기 토큰 삭제 성공');
+        } catch (error) {
+          debugPrint(
+            '⚠️ FCM 기기 토큰 삭제 실패: '
+            '${error.runtimeType}',
+          );
+        }
+
+        // 전체 처리 완료 후 회원 재확인
+        if (!await _isFcmSessionCurrent(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        )) {
+          debugPrint('⚠️ FCM 처리 완료 전 회원 변경');
+          return false;
+        }
+
+        return serverUnregistered && deviceTokenDeleted;
+      });
+    } catch (error) {
+      debugPrint(
+        '⚠️ FCM 로그아웃 통합 처리 오류: '
+        '${error.runtimeType}',
+      );
+
       return false;
-    } catch (e) {
-      debugPrint('FCM 토큰 해제 오류: $e');
-      return false;
-    }
-  }
-
-  // 150-9-9-3: 로그아웃 시 기기 FCM 토큰 삭제
-  static Future<void> deleteDeviceToken() async {
-    // 153-8-11-22-5단계: 웹에서는 FCM 기기 토큰 삭제 생략
-    if (kIsWeb) {
-      debugPrint('웹 환경: FCM 기기 토큰 삭제 생략');
-      return;
-    }
-
-    try {
-      await _messaging.deleteToken();
-
-      debugPrint('FCM 기기 토큰 삭제 성공');
-    } catch (e) {
-      debugPrint('FCM 기기 토큰 삭제 실패: $e');
     }
   }
 }

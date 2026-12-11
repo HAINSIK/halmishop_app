@@ -1,0 +1,120 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
+
+import '../lib/cart_provider.dart';
+import '../lib/models/banchan_model.dart';
+
+class _CartStore extends InMemorySharedPreferencesStore {
+  _CartStore() : super.withData({'flutter.member_id': '1'});
+
+  final firstWrite = Completer<void>();
+  final releaseFirstWrite = Completer<void>();
+  bool blockFirstWrite = false;
+  bool failFirstMember = false;
+
+  @override
+  Future<bool> setValue(String type, String key, Object value) async {
+    if (key == 'flutter.cart_member_1') {
+      if (blockFirstWrite && !firstWrite.isCompleted) {
+        firstWrite.complete();
+        await releaseFirstWrite.future;
+      }
+      if (failFirstMember) return false;
+    }
+    return super.setValue(type, key, value);
+  }
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  final product = Banchan(
+    id: 42,
+    name: 'Kimchi',
+    price: 5000,
+    category: '',
+    imageUrl: '',
+    isLiveProduct: false,
+  );
+
+  late _CartStore store;
+  late SharedPreferences prefs;
+  late CartProvider cart;
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    store = _CartStore();
+    SharedPreferencesStorePlatform.instance = store;
+    prefs = await SharedPreferences.getInstance();
+    cart = CartProvider();
+    expect(await cart.restoreCart(), isTrue);
+  });
+
+  tearDown(() => cart.dispose());
+
+  test('another member restores while a save is blocked', () async {
+    store.blockFirstWrite = true;
+    cart.addBanchan(product);
+    await store.firstWrite.future;
+
+    try {
+      await prefs.setString('member_id', '2');
+      cart.clearCartForAccountChange();
+      expect(
+        await cart.restoreCart().timeout(const Duration(seconds: 2)),
+        isTrue,
+      );
+      expect(cart.items, isEmpty);
+      cart.addBanchan(product);
+      await cart.waitForCartSave(storageKey: 'cart_member_2');
+    } finally {
+      store.releaseFirstWrite.complete();
+      await cart.waitForCartSave(storageKey: 'cart_member_1');
+    }
+    final saved = await store.getAll();
+    const expected = '[{"productId":42,"quantity":1}]';
+    expect(saved['flutter.cart_member_1'], expected);
+    expect(saved['flutter.cart_member_2'], expected);
+  });
+
+  test('logout retries the latest save and blocks new cart work', () async {
+    store.failFirstMember = true;
+    cart.addBanchan(product);
+    cart.increaseQuantity(0);
+
+    var logoutPreparationRan = false;
+    Future<void> prepareLogout() async {
+      logoutPreparationRan = true;
+      expect(cart.canModifyCart, isFalse);
+      cart.addBanchan(product);
+      expect(await cart.restoreCart(), isFalse);
+      expect(
+        await cart.logoutWithCartSaved(beforeLogout: () async {}),
+        isFalse,
+      );
+    }
+
+    await expectLater(
+      cart.logoutWithCartSaved(beforeLogout: prepareLogout),
+      throwsStateError,
+    );
+    expect(logoutPreparationRan, isFalse);
+    expect(cart.canModifyCart, isTrue);
+    expect(prefs.getString('member_id'), '1');
+
+    store.failFirstMember = false;
+    expect(await cart.logoutWithCartSaved(beforeLogout: prepareLogout), isTrue);
+    expect(logoutPreparationRan, isTrue);
+    expect(cart.items, isEmpty);
+    expect(prefs.getString('member_id'), isNull);
+    final saved = await store.getAll();
+    expect(jsonDecode(saved['flutter.cart_member_1'] as String), [
+      {'productId': 42, 'quantity': 2},
+    ]);
+  });
+}

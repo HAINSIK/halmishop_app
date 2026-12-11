@@ -7,31 +7,113 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'models/banchan_model.dart';
 import 'models/order_model.dart';
 import 'services/banchan_service.dart';
+import 'services/product_option_service.dart';
 import 'services/order_service.dart';
 import 'services/auth_service.dart';
+import 'models/product_option_model.dart';
 
+// 5-7-4-7-3-6-2-3-5-3-1단계:
+// 로그아웃 전체 진행 구간의 FCM 세션 보호
+import 'notification_service.dart';
+
+// 153-12-7-13-10-3-2단계:
+// 구매 옵션별 장바구니 품목 모델 확장
 class CartItem {
   final Banchan banchan;
+
+  // 고객이 선택한 구매 옵션
+  final ProductOption? option;
+
+  // 구매 옵션별 수량
   int quantity;
-  CartItem({required this.banchan, this.quantity = 1});
+
+  // 반찬 및 구매 옵션별 개별 요청사항
+  String itemMemo;
+
+  CartItem({
+    required this.banchan,
+    this.option,
+    this.quantity = 1,
+    this.itemMemo = '',
+  });
+
+  // 상품 ID
+  int get productId => banchan.id;
+
+  // 구매 옵션 ID
+  int? get optionId => option?.id;
+
+  // 상품 및 구매 옵션별 고유 식별값
+  String get itemKey => '$productId:${optionId ?? 0}';
+
+  // 구매 옵션 적용 여부
+  bool get hasPurchaseOption => option != null;
+
+  // 구매 옵션 1개당 가격
+  int get unitPrice => option?.regularPrice ?? banchan.price;
+
+  // 구매 옵션별 내용량
+  String get netWeight => option?.netWeight ?? banchan.netWeight;
+
+  // 구매 옵션별 상품 합계
+  int get subtotal => unitPrice * quantity;
+
+  // 고객 노출 여부
+  bool get isVisible => banchan.isVisible;
+
+  // 상품 및 구매 옵션 판매 가능 여부
+  bool get isSaleEnabled =>
+      banchan.isSaleEnabled && (option?.isSaleEnabled ?? false);
+
+  // 정상 구매 옵션 여부
+  bool get hasValidPurchaseOption {
+    final selectedOption = option;
+
+    return selectedOption != null &&
+        selectedOption.id > 0 &&
+        selectedOption.productId == banchan.id &&
+        selectedOption.regularPrice > 0 &&
+        selectedOption.netWeight.trim().isNotEmpty;
+  }
 }
 
-// 153-12-7-13-9-6-3-1단계:
-// 장바구니 상품 가격 변경 정보
+// 153-12-7-13-10-3-5-3-2단계:
+// 장바구니 구매 옵션별 가격 및 내용량 변경 정보
 class CartPriceChange {
   final int productId;
+  final int? optionId;
   final String productName;
+
   final int oldPrice;
   final int newPrice;
+
+  final String oldNetWeight;
+  final String newNetWeight;
+
   final int quantity;
 
   const CartPriceChange({
     required this.productId,
+    this.optionId,
     required this.productName,
     required this.oldPrice,
     required this.newPrice,
+    this.oldNetWeight = '',
+    this.newNetWeight = '',
     required this.quantity,
   });
+
+  // 상품 및 구매 옵션별 고유 식별값
+  String get itemKey => '$productId:${optionId ?? 0}';
+
+  // 가격 변경 여부
+  bool get hasPriceChanged => oldPrice != newPrice;
+
+  // 내용량 변경 여부
+  bool get hasNetWeightChanged => oldNetWeight != newNetWeight;
+
+  // 가격 또는 내용량 변경 여부
+  bool get hasChanged => hasPriceChanged || hasNetWeightChanged;
 }
 
 // 153-12-7-13-9-6-3-1단계:
@@ -62,6 +144,10 @@ class CartRefreshResult {
 class CartProvider with ChangeNotifier {
   final List<CartItem> _items = [];
   final OrderService _orderService = OrderService();
+
+  // 153-12-7-13-10-3-5-1단계:
+  // 장바구니 구매 옵션 일괄 조회 서비스
+  final ProductOptionService _productOptionService = ProductOptionService();
 
   // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-4-1단계:
   // 실제 주문 처리 중 중복 요청 및 장바구니 변경 보호
@@ -95,7 +181,19 @@ class CartProvider with ChangeNotifier {
   // 고객이 아직 확인하지 않은 장바구니 변경 내역
   final List<CartItem> _pendingRemovedItems = [];
 
-  final Map<int, CartPriceChange> _pendingPriceChanges = {};
+  // 153-12-7-13-10-3-5-3-2단계:
+  // 상품 ID 및 구매 옵션 ID 기준 변경 안내 관리
+  final Map<String, CartPriceChange> _pendingPriceChanges = {};
+
+  // 153-12-7-13-10-3-5-4-5단계:
+  // 구매 옵션 변경 안내 확인 및 저장 진행 상태
+  bool _isConfirmingCartChanges = false;
+
+  // 153-12-7-13-10-3-5-4-6단계:
+  // 변경 안내 확인 작업 종료 대기
+  Completer<void>? _cartChangeConfirmationCompletion;
+
+  bool get isConfirmingCartChanges => _isConfirmingCartChanges;
 
   // 숨김·삭제 상품 제거 안내
   List<CartItem> get pendingRemovedItems =>
@@ -125,18 +223,97 @@ class CartProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  // 153-12-7-13-9-6-3-6-3-1단계:
-  // 장바구니 변경 내역 고객 확인 처리
-  void dismissCartChangeNotice() {
-    // 상품 갱신 중에는 확인 처리하지 않음
-    if (_isRefreshingCart) return;
+  // 153-12-7-13-10-3-5-3-5단계:
+  // 고객 변경 안내 확인 및 최신 구매 옵션 정보 저장
+  Future<void> dismissCartChangeNotice() async {
+    if (!canModifyCart) return;
 
     if (!hasPendingCartChanges) return;
 
-    _pendingRemovedItems.clear();
+    final key = _activeCartStorageKey;
+
+    if (key == null) return;
+
+    final sessionVersion = _cartSessionVersion;
+
+    // 저장 실패 시 복구할 변경 내역 보관
+    final previousChanges = Map<String, CartPriceChange>.of(
+      _pendingPriceChanges,
+    );
+
+    final previousRemovedItems = List<CartItem>.of(_pendingRemovedItems);
+
+    // 변경 안내 확인 작업 종료 대기 객체 생성
+    final confirmationCompletion = Completer<void>();
+
+    _cartChangeConfirmationCompletion = confirmationCompletion;
+
+    // 변경 안내 확인 중 중복 조작 방지
+    _isConfirmingCartChanges = true;
+
+    // 고객 확인 처리
     _pendingPriceChanges.clear();
+    _pendingRemovedItems.clear();
 
     notifyListeners();
+
+    try {
+      // 고객이 확인한 최신 가격 및 내용량 저장
+      await _saveCart(storageKey: key);
+
+      if (_cartSessionVersion != sessionVersion ||
+          _activeCartStorageKey != key) {
+        return;
+      }
+
+      notifyListeners();
+    } catch (e) {
+      if (_cartSessionVersion != sessionVersion ||
+          _activeCartStorageKey != key) {
+        return;
+      }
+
+      // 저장 실패 시 기존 변경 안내 복구
+      for (final entry in previousChanges.entries) {
+        _pendingPriceChanges.putIfAbsent(entry.key, () => entry.value);
+      }
+
+      _pendingRemovedItems.insertAll(0, previousRemovedItems);
+
+      _syncPendingPriceChanges();
+
+      // 실패한 저장 재시도 데이터도 미확인 상태로 갱신
+      try {
+        await _saveCart(storageKey: key);
+      } catch (_) {
+        // 기존 회원별 저장 재시도 구조에서 처리
+      }
+
+      if (_cartSessionVersion != sessionVersion ||
+          _activeCartStorageKey != key) {
+        return;
+      }
+
+      debugPrint('장바구니 변경 확인 저장 실패: $e');
+
+      notifyListeners();
+    } finally {
+      // 현재 변경 안내 확인 작업 종료 처리
+      if (identical(
+        _cartChangeConfirmationCompletion,
+        confirmationCompletion,
+      )) {
+        _cartChangeConfirmationCompletion = null;
+        _isConfirmingCartChanges = false;
+      }
+
+      // 로그아웃 등에서 대기 중인 작업 해제
+      if (!confirmationCompletion.isCompleted) {
+        confirmationCompletion.complete();
+      }
+
+      notifyListeners();
+    }
   }
 
   // 로그인 계정 변경 시 이전 조회 결과 반영 방지
@@ -155,11 +332,31 @@ class CartProvider with ChangeNotifier {
   // 실제 주문 처리 중에도 장바구니 변경 차단
   bool get canModifyCart =>
       _activeCartStorageKey != null &&
+      _pendingLogoutRecoveryMemberId == null &&
       !_isRefreshingCart &&
       !_isPlacingOrder &&
-      !_isRestoringCart;
+      !_isRestoringCart &&
+      !_isLoggingOut &&
+      !_isConfirmingCartChanges;
 
-  Future<void> _pendingCartSave = Future.value();
+  bool _isLoggingOut = false;
+
+  // 5-7-4-7-2-3-2-3단계:
+  // 인증정보 삭제 실패 후 로그아웃 복구 대상 보관
+  String? _pendingLogoutRecoveryMemberId;
+  int? _pendingLogoutRecoverySessionVersion;
+  String? _pendingLogoutRecoveryToken;
+
+  // 5-7-4-7-2-3-4-1단계:
+  // 로그아웃 복구 대기 정보 공통 초기화
+  void _clearPendingLogoutRecovery() {
+    _pendingLogoutRecoveryMemberId = null;
+    _pendingLogoutRecoverySessionVersion = null;
+    _pendingLogoutRecoveryToken = null;
+  }
+
+  final Map<String, Future<void>> _pendingCartSaves = {};
+  static final _storageKeyPattern = RegExp(r"^cart_member_[1-9][0-9]*$");
 
   // 장바구니 저장 실패 시 회원별 재시도 데이터 보관
   final Map<String, String> _failedCartSaves = {};
@@ -169,11 +366,12 @@ class CartProvider with ChangeNotifier {
 
     final memberId = prefs.getString('member_id');
 
-    if (memberId == null || memberId.isEmpty) {
+    if (memberId == null) {
       return null;
     }
 
-    return 'cart_member_$memberId';
+    final key = 'cart_member_$memberId';
+    return _storageKeyPattern.hasMatch(key) ? key : null;
   }
 
   // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-4-3단계:
@@ -204,67 +402,82 @@ class CartProvider with ChangeNotifier {
 
   // 153-12-7-13-9-6-3-4-1단계:
   // 회원별 장바구니 저장 공간 및 저장 결과 보호
-  Future<void> _saveCart({String? storageKey, List<CartItem>? itemsToSave}) {
+  Future<void> _saveCart({
+    String? storageKey,
+    List<CartItem>? itemsToSave,
+    Map<String, CartPriceChange>? changesToPreserve,
+  }) {
     // 저장 요청 시점의 장바구니 데이터 복사
     final sourceItems = itemsToSave ?? _items;
 
+    // 153-12-7-13-10-3-5-3-5단계:
+    // 고객이 확인하지 않은 최초 가격 및 내용량 보호
+    final pendingChanges = changesToPreserve ?? _pendingPriceChanges;
+
     final cartData = sourceItems.map((item) {
-      return {'productId': item.banchan.id, 'quantity': item.quantity};
+      final pendingChange = pendingChanges[item.itemKey];
+
+      return <String, dynamic>{
+        'productId': item.productId,
+        'productName': item.banchan.name,
+        'optionId': item.optionId,
+        'quantity': item.quantity,
+
+        // 고객 확인 전까지 최초 가격 유지
+        'regularPrice': pendingChange?.oldPrice ?? item.unitPrice,
+
+        // 고객 확인 전까지 최초 내용량 유지
+        'netWeight': pendingChange?.oldNetWeight ?? item.netWeight,
+
+        'itemMemo': item.itemMemo,
+      };
     }).toList();
 
     final encodedData = jsonEncode(cartData);
 
     // 저장 요청 시점의 회원 저장 공간 고정
     final key = storageKey ?? _activeCartStorageKey;
-    // 기존 저장 요청과 순차적으로 처리
-    final saveTask = _pendingCartSave
-        .catchError((Object error) {
-          debugPrint('이전 장바구니 저장 오류: $error');
-        })
-        .then((_) async {
-          // 저장 요청 시점에 확보한 회원 저장 공간 검증
-          if (key == null ||
-              !RegExp(r'^cart_member_[1-9][0-9]*$').hasMatch(key)) {
-            throw StateError('장바구니 회원 저장 공간을 확인할 수 없습니다.');
-          }
+    if (key == null || !_storageKeyPattern.hasMatch(key)) {
+      throw StateError('장바구니 회원 저장 공간을 확인할 수 없습니다.');
+    }
 
-          try {
-            final prefs = await SharedPreferences.getInstance();
-
-            final saved = await prefs.setString(key, encodedData);
-
-            // 실제 저장 결과 확인
-            if (!saved) {
-              throw StateError('장바구니 저장에 실패했습니다.');
-            }
-
-            // 정상 저장된 회원의 이전 실패 데이터 제거
-            _failedCartSaves.remove(key);
-
-            debugPrint('장바구니 저장 성공: ${cartData.length}개 품목');
-          } catch (error) {
-            // 저장 실패 시 해당 회원의 최신 저장 요청 데이터 보관
-            _failedCartSaves[key] = encodedData;
-
-            debugPrint(
-              '⚠️ 장바구니 저장 실패 데이터 보관: '
-              '${cartData.length}개 품목, '
-              '오류 유형: ${error.runtimeType}',
-            );
-
-            // 기존 호출부에도 저장 실패 전달
-            rethrow;
-          }
-        });
-
-    _pendingCartSave = saveTask;
-
-    // await 없이 호출하는 기존 함수의 비동기 오류 보호
-    saveTask.catchError((Object error) {
-      debugPrint('장바구니 저장 실패: $error');
+    return _queueCartSave(key, () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final saved = await prefs.setString(key, encodedData);
+        if (!saved) {
+          throw StateError('장바구니 저장에 실패했습니다.');
+        }
+        _failedCartSaves.remove(key);
+      } catch (error) {
+        _failedCartSaves[key] = encodedData;
+        rethrow;
+      }
     });
+  }
 
-    return saveTask;
+  Future<void> _queueCartSave(
+    String storageKey,
+    Future<void> Function() operation,
+  ) {
+    final previous = _pendingCartSaves[storageKey] ?? Future<void>.value();
+    final task = previous.then((_) => operation());
+    // 호출자에게는 이 작업의 오류를 전달하고, 다음 작업은 계속 진행한다.
+    final tail = task.then<void>(
+      (_) {},
+      onError: (Object error) {
+        debugPrint('장바구니 저장 작업 실패: ${error.runtimeType}');
+      },
+    );
+    _pendingCartSaves[storageKey] = tail;
+    unawaited(
+      tail.then((_) {
+        if (identical(_pendingCartSaves[storageKey], tail)) {
+          _pendingCartSaves.remove(storageKey);
+        }
+      }),
+    );
+    return task;
   }
 
   // 지정된 회원의 장바구니 저장 실패 데이터 재시도
@@ -296,39 +509,304 @@ class CartProvider with ChangeNotifier {
     }
   }
 
-  // 지정된 회원의 장바구니 저장 완료 및 재시도 보호
   Future<void> waitForCartSave({required String storageKey}) async {
-    final retryTask = _pendingCartSave
-        .catchError((Object error) {
-          debugPrint('⚠️ 이전 장바구니 저장 오류: ${error.runtimeType}');
+    if (!_storageKeyPattern.hasMatch(storageKey)) {
+      throw ArgumentError('장바구니 회원 저장 공간 형식 오류');
+    }
+    await _queueCartSave(storageKey, () => _retryFailedCartSaves(storageKey));
+  }
 
-          // 회원별로 복구할 수 없는 저장 오류는 그대로 전달
-          if (_failedCartSaves.isEmpty) {
-            throw error;
-          }
-        })
-        .then((_) async {
-          // 현재 작업 대상 회원의 실패 데이터만 재시도
-          await _retryFailedCartSaves(storageKey);
-        });
+  // 5-7-4-7-2-3-4-2단계:
+  // 공통 인증 대기열을 이용한 로그아웃 복구 재시도
+  Future<bool> _retryPendingLogoutRecovery({
+    required int sessionVersion,
+  }) async {
+    final memberId = _pendingLogoutRecoveryMemberId;
+    final recoverySessionVersion = _pendingLogoutRecoverySessionVersion;
+    final recoveryToken = _pendingLogoutRecoveryToken;
 
-    // 기존 순차 저장 구조 유지
-    _pendingCartSave = retryTask;
+    if (memberId == null ||
+        recoveryToken == null ||
+        recoverySessionVersion != sessionVersion ||
+        _cartSessionVersion != sessionVersion) {
+      return false;
+    }
+
+    final storageKey = 'cart_member_$memberId';
+
+    // 기존 회원의 장바구니 저장 완료 확인
+    await waitForCartSave(storageKey: storageKey);
+
+    if (_cartSessionVersion != sessionVersion) {
+      return false;
+    }
+
+    // 인증정보 재조회 및 복구를 공통 대기열에서 처리
+    final recovered = await AuthService().recoverPendingLogout(
+      expectedMemberId: memberId,
+      expectedToken: recoveryToken,
+      isSessionCurrent: () => _cartSessionVersion == sessionVersion,
+    );
+
+    if (!recovered || _cartSessionVersion != sessionVersion) {
+      return false;
+    }
+
+    // 새로운 로그인 인증정보 존재 여부 확인
+    final prefs = await SharedPreferences.getInstance();
+
+    if (prefs.getString('jwt_token') != null ||
+        prefs.getString('member_id') != null ||
+        _cartSessionVersion != sessionVersion) {
+      return false;
+    }
+
+    // 메모리 장바구니 및 복구 대기 정보 초기화
+    clearCartForAccountChange();
+
+    // 5-7-4-7-3-6-2-3-5-5-5-3단계:
+    // 로그아웃 재시도 복구 성공 후 FCM 복구 대기 잠금 해제
+    NotificationService.setFcmLogoutRecoveryPending(false);
+
+    debugPrint('✅ 로그아웃 인증정보 재시도 복구 완료');
+
+    return true;
+  }
+
+  // 5-7-4-5단계:
+  // 회원별 장바구니 저장 및 로그아웃 인증정보 보호
+  Future<bool> logoutWithCartSaved({
+    required Future<void> Function(String memberId, String jwtToken)
+    beforeLogout,
+  }) async {
+    // 중복 로그아웃 방지
+    if (_isLoggingOut) return false;
+
+    // 5-7-4-7-3-6-2-3-5-3-2단계:
+    // 로그아웃 시작 시 FCM 등록 잠금 활성화
+    if (!NotificationService.beginFcmLogout()) {
+      debugPrint('⚠️ FCM 로그아웃 작업이 이미 진행 중입니다.');
+      return false;
+    }
+
+    final sessionVersion = _cartSessionVersion;
+
+    // 5-7-4-7-3-6-2-3-5-5-6-4-1단계:
+    // 로그아웃 실패 후 FCM 등록 복구 대상 정보 보관
+    String? fcmRecoveryMemberId;
+    String? fcmRecoveryToken;
+
+    // 인증정보 삭제 작업 시작 여부
+    bool hasAuthLogoutStarted = false;
+
+    _isLoggingOut = true;
 
     try {
-      await retryTask;
+      notifyListeners();
 
-      debugPrint('✅ 해당 회원의 장바구니 저장 작업 완료');
-    } catch (error) {
-      debugPrint('⚠️ 장바구니 저장 대기 중 오류: ${error.runtimeType}');
+      // 인증정보 일부 삭제 실패 후 복구 재시도
+      if (_pendingLogoutRecoveryMemberId != null &&
+          _pendingLogoutRecoverySessionVersion == sessionVersion) {
+        return await _retryPendingLogoutRecovery(
+          sessionVersion: sessionVersion,
+        );
+      }
 
-      rethrow;
+      // 로그아웃 시작 회원번호 확보
+      final memberId = await AuthService.captureOrderMemberId();
+
+      if (memberId == null || _cartSessionVersion != sessionVersion) {
+        return false;
+      }
+
+      // 로그아웃 시작 JWT 확보
+      final logoutToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (logoutToken == null || _cartSessionVersion != sessionVersion) {
+        return false;
+      }
+
+      // 5-7-4-7-3-6-2-3-5-5-6-4-2단계:
+      // 로그아웃 실패 시 FCM 복구에 사용할 회원번호 및 JWT 보관
+      fcmRecoveryMemberId = memberId;
+      fcmRecoveryToken = logoutToken;
+
+      // 로그아웃 대상 장바구니 저장 공간 확보
+      final storageKey = await _cartStorageKey();
+
+      if (storageKey == null ||
+          storageKey != 'cart_member_$memberId' ||
+          _cartSessionVersion != sessionVersion) {
+        return false;
+      }
+
+      // 진행 중인 주문 및 장바구니 작업 완료 대기
+      await _waitForOrderCompletion();
+      await _restoreCompletion?.future;
+      // 153-12-7-13-10-3-5-4-6단계:
+      // 구매 옵션 변경 안내 확인 및 저장 복구 종료 대기
+      await _cartChangeConfirmationCompletion?.future;
+
+      // 대기 중 로그인 세션 변경 확인
+      if (_cartSessionVersion != sessionVersion) {
+        return false;
+      }
+      await _activeCartRefresh;
+
+      // 해당 회원의 장바구니 저장 완료 대기
+      await waitForCartSave(storageKey: storageKey);
+
+      // 저장 완료 후 회원 및 JWT 재확인
+      final currentToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (currentToken != logoutToken ||
+          await _cartStorageKey() != storageKey ||
+          _cartSessionVersion != sessionVersion) {
+        debugPrint('⚠️ 로그아웃 대기 중 인증정보 변경');
+        return false;
+      }
+
+      // 로그아웃 시작 시 확보한 회원 및 JWT로 FCM 처리
+      await beforeLogout(memberId, logoutToken);
+
+      // FCM 처리 완료 후 회원 및 JWT 재확인
+      final finalToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (finalToken != logoutToken ||
+          await _cartStorageKey() != storageKey ||
+          _cartSessionVersion != sessionVersion) {
+        debugPrint('⚠️ 로그아웃 완료 전 인증정보 변경');
+        return false;
+      }
+
+      // 5-7-4-7-2-3-2-1단계:
+      // 인증정보 삭제 및 일부 삭제 실패 복구
+      final authService = AuthService();
+
+      bool loggedOut = false;
+
+      try {
+        // 5-7-4-7-3-6-2-3-5-5-6-4-4단계:
+        // 인증정보 삭제 작업 시작 여부 기록
+        hasAuthLogoutStarted = true;
+
+        // 인증정보 변경 대기열 내부에서 최종 검증 및 삭제
+        loggedOut = await authService.logoutIfSessionMatches(
+          expectedMemberId: memberId,
+          expectedToken: logoutToken,
+        );
+      } catch (error) {
+        debugPrint('⚠️ 로그아웃 인증정보 삭제 실패: ${error.runtimeType}');
+
+        // 장바구니 세션 변경 시 복구 중단
+        if (_cartSessionVersion != sessionVersion) {
+          return false;
+        }
+
+        // 인증정보 재조회 전에 복구 대상 회원 및 세션 보관
+        _pendingLogoutRecoveryMemberId = memberId;
+        _pendingLogoutRecoverySessionVersion = sessionVersion;
+        _pendingLogoutRecoveryToken = logoutToken;
+
+        // 5-7-4-7-3-6-2-3-5-5-5-1단계:
+        // 인증정보 복구 완료까지 FCM 등록 및 세션 활성화 차단
+        NotificationService.setFcmLogoutRecoveryPending(true);
+
+        // 공통 인증 대기열 내부에서 인증정보 재조회 및 복구
+        loggedOut = await authService.recoverPendingLogout(
+          expectedMemberId: memberId,
+          expectedToken: logoutToken,
+          isSessionCurrent: () => _cartSessionVersion == sessionVersion,
+        );
+
+        if (!loggedOut) {
+          debugPrint('⚠️ 로그아웃 인증정보 복구 중단');
+
+          return false;
+        }
+
+        debugPrint('✅ 로그아웃 인증정보 복구 완료');
+      }
+
+      if (!loggedOut || _cartSessionVersion != sessionVersion) {
+        return false;
+      }
+
+      // 새로운 로그인 정보가 생성되었는지 확인
+      final prefs = await SharedPreferences.getInstance();
+
+      if (prefs.getString('jwt_token') != null ||
+          prefs.getString('member_id') != null ||
+          _cartSessionVersion != sessionVersion) {
+        debugPrint('⚠️ 로그아웃 후 새로운 인증정보 감지');
+        return false;
+      }
+
+      // 메모리 장바구니 및 복구 대기 정보 초기화
+      clearCartForAccountChange();
+
+      // 5-7-4-7-3-6-2-3-5-5-5-2단계:
+      // 정상 로그아웃 및 인증정보 복구 완료 후 FCM 복구 대기 잠금 해제
+      NotificationService.setFcmLogoutRecoveryPending(false);
+
+      debugPrint('✅ 회원별 장바구니 저장 및 로그아웃 완료');
+
+      return true;
+    } finally {
+      // 5-7-4-7-3-6-2-3-5-3-3단계:
+      // 성공·실패·예외와 관계없이 FCM 진행 잠금 해제
+      NotificationService.finishFcmLogout();
+
+      try {
+        // 5-7-4-7-3-6-2-3-5-5-6-4-5단계:
+        // 인증정보 삭제 전 로그아웃이 중단된 경우에만
+        // 기존 로그인 회원의 FCM 등록 복구 시도
+        // 5-7-4-7-3-6-2-4-2-4-4단계:
+        // FCM 연결 해제 시작 여부와 관계없이
+        // 인증정보 삭제 전 중단된 기존 회원 세션 복구
+        // 5-7-4-7-3-6-2-4-3-3단계:
+        // 인증정보 확보 전 로그아웃이 중단된 경우에도
+        // 기존 활성 FCM 세션을 이용한 복구 허용
+        if (!hasAuthLogoutStarted &&
+            _cartSessionVersion == sessionVersion &&
+            _pendingLogoutRecoveryMemberId == null &&
+            !NotificationService.isFcmLogoutRecoveryPending) {
+          await NotificationService.restoreFcmAfterFailedLogout(
+            expectedMemberId: fcmRecoveryMemberId,
+            expectedToken: fcmRecoveryToken,
+            isCartSessionCurrent: () => _cartSessionVersion == sessionVersion,
+          );
+        }
+      } catch (error) {
+        debugPrint(
+          '⚠️ 로그아웃 실패 후 FCM 복구 처리 오류: '
+          '${error.runtimeType}',
+        );
+      } finally {
+        // 5-7-4-7-3-6-2-4-2-4-4단계:
+        // 로그아웃 및 FCM 복구 종료 후 임시 세션 정보 제거
+        NotificationService.clearPreviousFcmLogoutSession();
+
+        // FCM 복구 성공·실패·예외와 관계없이
+        // 장바구니 로그아웃 잠금 해제
+        _isLoggingOut = false;
+        notifyListeners();
+      }
     }
   }
 
   // 153-12-7-13-9-4-7-7-4-10-2-7단계:
   // 정상 빈 장바구니와 저장 데이터 읽기 오류 구분
-  Future<List<Map<String, int>>?> _loadSavedCart(String key) async {
+  // 153-12-7-13-10-3-5-2-2단계:
+  // 구매 옵션별 장바구니 저장 데이터 읽기
+  // 기존 상품 ID 및 수량만 저장된 데이터도 호환
+  Future<List<Map<String, dynamic>>?> _loadSavedCart(String key) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final savedData = prefs.getString(key);
@@ -346,7 +824,8 @@ class CartProvider with ChangeNotifier {
         return null;
       }
 
-      final List<Map<String, int>> result = [];
+      final List<Map<String, dynamic>> result = [];
+      final Set<String> savedItemKeys = {};
 
       for (final item in decoded) {
         if (item is! Map) {
@@ -366,7 +845,64 @@ class CartProvider with ChangeNotifier {
           return null;
         }
 
-        result.add({'productId': productId, 'quantity': quantity});
+        // 기존 장바구니는 구매 옵션 ID가 없을 수 있음
+        final rawOptionId = item['optionId'];
+
+        final int? optionId = rawOptionId == null
+            ? null
+            : int.tryParse(rawOptionId.toString());
+
+        if (rawOptionId != null && (optionId == null || optionId <= 0)) {
+          debugPrint('장바구니 구매 옵션 ID 오류');
+          return null;
+        }
+
+        // 저장 당시 가격 및 내용량
+        final rawPrice = item['regularPrice'];
+
+        final int? regularPrice = rawPrice == null
+            ? null
+            : int.tryParse(rawPrice.toString());
+
+        final netWeight = item['netWeight'];
+        final productName = item['productName'];
+        final itemMemo = item['itemMemo'];
+
+        // 신규 구매 옵션 데이터 검증
+        if (optionId != null &&
+            (regularPrice == null ||
+                regularPrice <= 0 ||
+                netWeight is! String ||
+                netWeight.trim().isEmpty)) {
+          debugPrint('장바구니 구매 옵션 저장 정보 오류');
+          return null;
+        }
+
+        // 문자열 데이터 형식 검증
+        if ((productName != null && productName is! String) ||
+            (netWeight != null && netWeight is! String) ||
+            (itemMemo != null && itemMemo is! String)) {
+          debugPrint('장바구니 저장 문자열 형식 오류');
+          return null;
+        }
+
+        // 동일 상품 및 구매 옵션 중복 저장 방지
+        final itemKey = '$productId:${optionId ?? 0}';
+
+        if (!savedItemKeys.add(itemKey)) {
+          debugPrint('장바구니 중복 저장 품목 오류');
+          return null;
+        }
+
+        result.add({
+          'productId': productId,
+          'productName': productName ?? '',
+          'optionId': optionId,
+          'quantity': quantity,
+          'regularPrice': regularPrice,
+          'netWeight': netWeight ?? '',
+          'itemMemo': itemMemo ?? '',
+        });
       }
 
       return result;
@@ -394,6 +930,12 @@ class CartProvider with ChangeNotifier {
   // 로그인 복원 및 숨김·삭제 상품 영구 제거
 
   Future<bool> restoreCart() async {
+    // 로그아웃, 인증정보 복구 및 변경 안내 저장 중 복원 차단
+    if (_isLoggingOut ||
+        _pendingLogoutRecoveryMemberId != null ||
+        _isConfirmingCartChanges) {
+      return false;
+    }
     // 복원을 요청한 시점의 로그인 세션 확보
     final sessionVersion = _cartSessionVersion;
 
@@ -423,8 +965,11 @@ class CartProvider with ChangeNotifier {
       return false;
     }
 
-    // 복원 시작 전 로그인 세션 최종 확인
-    if (_cartSessionVersion != sessionVersion) {
+    // 복원 시작 전 로그인 세션 및 저장 진행 상태 확인
+    if (_isLoggingOut ||
+        _pendingLogoutRecoveryMemberId != null ||
+        _isConfirmingCartChanges ||
+        _cartSessionVersion != sessionVersion) {
       return false;
     }
 
@@ -539,13 +1084,49 @@ class CartProvider with ChangeNotifier {
         for (final product in products) product.id: product,
       };
 
+      // 153-12-7-13-10-3-5-3-1단계:
+      // 복원 대상 상품의 구매 옵션 일괄 조회
+      final restoreProductIds = savedItems
+          .map((saved) => saved['productId'] as int)
+          .where((productId) {
+            final product = latestProducts[productId];
+
+            return product != null && product.isVisible;
+          })
+          .toSet();
+
+      // 판매중지 옵션까지 포함한 최신 구매 옵션 조회
+      final cartOptions = await _productOptionService.fetchCartOptions(
+        restoreProductIds,
+      );
+
+      // 구매 옵션 조회 중 로그인 계정 및 세션 변경 확인
+      final keyAfterOptionLoad = await _cartStorageKey();
+
+      if (keyAfterOptionLoad != key || _cartSessionVersion != sessionVersion) {
+        debugPrint('장바구니 복원 취소: 구매 옵션 조회 중 계정 변경');
+
+        return false;
+      }
+
+      // 상품 ID와 구매 옵션 ID 기준 최신 옵션 정보 구성
+      final latestOptions = <String, ProductOption>{
+        for (final option in cartOptions)
+          '${option.productId}:${option.id}': option,
+      };
+
+      // 153-12-7-13-10-3-5-3-3단계:
+      // 구매 옵션별 장바구니 복원 및 변경 정보 확인
       final restoredItems = <CartItem>[];
+      final restoredPriceChanges = <CartPriceChange>[];
 
       int removedCount = 0;
 
       for (final saved in savedItems) {
-        final productId = saved['productId'];
-        final quantity = saved['quantity'];
+        final productId = saved['productId'] as int;
+        final optionId = saved['optionId'] as int?;
+        final quantity = saved['quantity'] as int;
+        final itemMemo = saved['itemMemo'] as String;
 
         final product = latestProducts[productId];
 
@@ -556,14 +1137,69 @@ class CartProvider with ChangeNotifier {
           continue;
         }
 
-        // 판매중지 상품도 기존 수량 그대로 복원
-        restoredItems.add(CartItem(banchan: product, quantity: quantity!));
+        // 기존 구매 옵션 미지정 장바구니 품목
+        // 임의로 기본 구매 옵션을 지정하지 않음
+        if (optionId == null) {
+          restoredItems.add(
+            CartItem(banchan: product, quantity: quantity, itemMemo: itemMemo),
+          );
+
+          continue;
+        }
+
+        // 저장된 상품 ID 및 구매 옵션 ID 기준 조회
+        final itemKey = '$productId:$optionId';
+        final latestOption = latestOptions[itemKey];
+
+        // 삭제된 구매 옵션만 개별 제거
+        if (latestOption == null) {
+          removedCount++;
+
+          continue;
+        }
+
+        // 저장 당시 구매 옵션 정보
+        final savedPrice = saved['regularPrice'] as int;
+        final savedNetWeight = saved['netWeight'] as String;
+
+        // 가격 또는 내용량 변경 확인
+        if (savedPrice != latestOption.regularPrice ||
+            savedNetWeight != latestOption.netWeight) {
+          restoredPriceChanges.add(
+            CartPriceChange(
+              productId: productId,
+              optionId: optionId,
+              productName: product.name,
+              oldPrice: savedPrice,
+              newPrice: latestOption.regularPrice,
+              oldNetWeight: savedNetWeight,
+              newNetWeight: latestOption.netWeight,
+              quantity: quantity,
+            ),
+          );
+        }
+
+        // 판매중지 상품 및 구매 옵션도 그대로 복원
+        restoredItems.add(
+          CartItem(
+            banchan: product,
+            option: latestOption,
+            quantity: quantity,
+            itemMemo: itemMemo,
+          ),
+        );
       }
 
-      // 숨김·삭제 상품이 제거된 경우
-      // 변경된 장바구니를 먼저 저장
+      // 숨김·삭제 상품 또는 삭제된 구매 옵션이 제거된 경우
+      // 미확인 가격 및 내용량 변경 정보를 유지하면서 저장
       if (removedCount > 0) {
-        await _saveCart(storageKey: key, itemsToSave: restoredItems);
+        await _saveCart(
+          storageKey: key,
+          itemsToSave: restoredItems,
+          changesToPreserve: {
+            for (final change in restoredPriceChanges) change.itemKey: change,
+          },
+        );
       }
 
       // 저장 도중 로그인 계정 변경 확인
@@ -580,6 +1216,13 @@ class CartProvider with ChangeNotifier {
       _items.addAll(restoredItems);
 
       _removedItemsDuringRestore = removedCount;
+
+      // 153-12-7-13-10-3-5-3-3단계:
+      // 복원 과정에서 발견한 구매 옵션 변경 내역 반영
+      _accumulateCartChanges(
+        removedItems: const <CartItem>[],
+        priceChanges: restoredPriceChanges,
+      );
 
       // 복원에 성공한 회원의 저장 공간 연결
       _activeCartStorageKey = key;
@@ -617,75 +1260,92 @@ class CartProvider with ChangeNotifier {
     }
   }
 
-  // 153-12-7-13-9-6-4-4단계:
-  // 현재 장바구니 기준 가격 변경 안내 정리
+  // 153-12-7-13-10-3-5-3-2단계:
+  // 현재 장바구니 기준 구매 옵션별 변경 안내 정리
   void _syncPendingPriceChanges() {
     if (_pendingPriceChanges.isEmpty) return;
 
-    final currentItems = <int, CartItem>{
-      for (final item in _items) item.banchan.id: item,
+    final currentItems = <String, CartItem>{
+      for (final item in _items) item.itemKey: item,
     };
 
-    // 장바구니에서 삭제된 상품의 가격 안내 제거
+    // 장바구니에서 제거된 구매 옵션의 변경 안내 제거
     _pendingPriceChanges.removeWhere(
-      (productId, change) => !currentItems.containsKey(productId),
+      (itemKey, change) => !currentItems.containsKey(itemKey),
     );
 
-    // 현재 장바구니 수량 및 상품명 반영
-    _pendingPriceChanges.updateAll((productId, change) {
-      final item = currentItems[productId]!;
+    // 현재 구매 옵션의 수량 및 상품명 반영
+    _pendingPriceChanges.updateAll((itemKey, change) {
+      final item = currentItems[itemKey]!;
 
       return CartPriceChange(
-        productId: change.productId,
+        productId: item.productId,
+        optionId: item.optionId,
         productName: item.banchan.name,
         oldPrice: change.oldPrice,
         newPrice: change.newPrice,
+        oldNetWeight: change.oldNetWeight,
+        newNetWeight: change.newNetWeight,
         quantity: item.quantity,
       );
     });
   }
 
-  // 153-12-7-13-9-6-3-6-3-2단계:
-  // 고객이 확인하지 않은 상품 변경 내역 누적
+  // 153-12-7-13-10-3-5-3-2단계:
+  // 고객이 확인하지 않은 구매 옵션 변경 내역 누적
   void _accumulateCartChanges({
     required List<CartItem> removedItems,
     required List<CartPriceChange> priceChanges,
   }) {
-    // 숨김·삭제 상품 제거 내역 누적
+    // 숨김·삭제 상품 및 삭제된 구매 옵션 제거 내역 누적
     for (final item in removedItems) {
       _pendingRemovedItems.add(
-        CartItem(banchan: item.banchan, quantity: item.quantity),
+        CartItem(
+          banchan: item.banchan,
+          option: item.option,
+          quantity: item.quantity,
+          itemMemo: item.itemMemo,
+        ),
       );
 
-      // 제거된 상품의 가격 변경 안내는 제외
-      _pendingPriceChanges.remove(item.banchan.id);
+      // 제거된 구매 옵션의 변경 안내 제외
+      _pendingPriceChanges.remove(item.itemKey);
     }
 
-    // 가격 변경 내역 누적
+    // 구매 옵션별 가격 및 내용량 변경 내역 누적
     for (final change in priceChanges) {
-      final previousChange = _pendingPriceChanges[change.productId];
+      final itemKey = change.itemKey;
 
-      // 고객이 아직 확인하지 않았다면 최초 가격 유지
+      final previousChange = _pendingPriceChanges[itemKey];
+
+      // 고객이 아직 확인하지 않았다면 최초 정보 유지
       final originalPrice = previousChange?.oldPrice ?? change.oldPrice;
 
-      // 최초 가격으로 돌아온 경우 변경 안내 제거
-      if (originalPrice == change.newPrice) {
-        _pendingPriceChanges.remove(change.productId);
+      final originalNetWeight =
+          previousChange?.oldNetWeight ?? change.oldNetWeight;
+
+      // 가격과 내용량이 모두 최초 정보로 돌아온 경우
+      if (originalPrice == change.newPrice &&
+          originalNetWeight == change.newNetWeight) {
+        _pendingPriceChanges.remove(itemKey);
 
         continue;
       }
 
-      // 최초 가격과 최신 가격을 기준으로 안내 갱신
-      _pendingPriceChanges[change.productId] = CartPriceChange(
+      // 최초 정보와 최신 정보를 기준으로 변경 안내 갱신
+      _pendingPriceChanges[itemKey] = CartPriceChange(
         productId: change.productId,
+        optionId: change.optionId,
         productName: change.productName,
         oldPrice: originalPrice,
         newPrice: change.newPrice,
+        oldNetWeight: originalNetWeight,
+        newNetWeight: change.newNetWeight,
         quantity: change.quantity,
       );
     }
 
-    // 현재 장바구니 기준 가격 변경 안내 정리
+    // 현재 장바구니 기준 변경 안내 정리
     _syncPendingPriceChanges();
   }
 
@@ -693,6 +1353,29 @@ class CartProvider with ChangeNotifier {
   // 장바구니 최신 상품 정보 갱신 및 중복 요청 보호
 
   Future<CartRefreshResult> refreshCartProducts() async {
+    // 변경 안내 확인 저장 중에는 최신 정보 갱신 보류
+    if (_isConfirmingCartChanges) {
+      return CartRefreshResult(
+        success: false,
+        errorMessage: '변경된 구매 옵션 정보를 저장하고 있어요.',
+      );
+    }
+
+    // 인증정보 복구 대기 중 상품 정보 갱신 차단
+    if (_pendingLogoutRecoveryMemberId != null) {
+      return const CartRefreshResult(
+        success: false,
+        errorMessage: '로그아웃을 다시 진행해 주세요.',
+      );
+    }
+
+    if (_isLoggingOut) {
+      return const CartRefreshResult(
+        success: false,
+        errorMessage: "로그아웃을 처리하고 있어요.",
+      );
+    }
+
     // 장바구니 복원 중 상품 정보 갱신 차단
     if (_isRestoringCart) {
       debugPrint('장바구니 상품 갱신 보류: 장바구니 복원 중');
@@ -775,6 +1458,12 @@ class CartProvider with ChangeNotifier {
         return accountChangedResult;
       }
 
+      await waitForCartSave(storageKey: key);
+      if (await _cartStorageKey() != key ||
+          _cartSessionVersion != sessionVersion) {
+        return accountChangedResult;
+      }
+
       // 빈 장바구니는 상품 조회 생략
       if (_items.isEmpty) {
         debugPrint('장바구니 상품 갱신: 빈 장바구니');
@@ -808,67 +1497,126 @@ class CartProvider with ChangeNotifier {
         for (final product in products) product.id: product,
       };
 
+      // 153-12-7-13-10-3-5-3-4단계:
+      // 현재 장바구니 구매 옵션 일괄 조회
+      final refreshProductIds = _items.map((item) => item.productId).where((
+        productId,
+      ) {
+        final product = latestProducts[productId];
+
+        return product != null && product.isVisible;
+      }).toSet();
+
+      final cartOptions = await _productOptionService.fetchCartOptions(
+        refreshProductIds,
+      );
+
+      // 구매 옵션 조회 중 계정 변경 확인
+      final keyAfterOptionLoad = await _cartStorageKey();
+
+      if (_cartSessionVersion != sessionVersion ||
+          keyAfterOptionLoad != key ||
+          _activeCartStorageKey != key) {
+        return accountChangedResult;
+      }
+
+      // 상품 ID 및 구매 옵션 ID 기준 최신 정보 구성
+      final latestOptions = <String, ProductOption>{
+        for (final option in cartOptions)
+          '${option.productId}:${option.id}': option,
+      };
+
       final updatedItems = <CartItem>[];
       final removedItems = <CartItem>[];
       final stoppedItems = <CartItem>[];
       final priceChanges = <CartPriceChange>[];
 
       for (final item in _items) {
-        final latestProduct = latestProducts[item.banchan.id];
+        final latestProduct = latestProducts[item.productId];
 
-        // 숨김 또는 삭제된 상품은 장바구니 제외
+        // 숨김 또는 삭제된 상품 제외
         if (latestProduct == null || !latestProduct.isVisible) {
           removedItems.add(
-            CartItem(banchan: item.banchan, quantity: item.quantity),
+            CartItem(
+              banchan: item.banchan,
+              option: item.option,
+              quantity: item.quantity,
+              itemMemo: item.itemMemo,
+            ),
           );
 
           continue;
         }
 
-        // 상품 가격 변경 기록
-        if (item.banchan.price != latestProduct.price) {
+        // 기존 구매 옵션 미지정 품목은 유지
+        // 임의로 기본 구매 옵션을 지정하지 않음
+        if (!item.hasPurchaseOption) {
+          final updatedItem = CartItem(
+            banchan: latestProduct,
+            quantity: item.quantity,
+            itemMemo: item.itemMemo,
+          );
+
+          updatedItems.add(updatedItem);
+
+          if (!latestProduct.isSaleEnabled) {
+            stoppedItems.add(updatedItem);
+          }
+
+          continue;
+        }
+
+        // 기존에 선택한 구매 옵션의 최신 정보 조회
+        final latestOption = latestOptions[item.itemKey];
+
+        // 삭제된 구매 옵션만 개별 제거
+        if (latestOption == null) {
+          removedItems.add(
+            CartItem(
+              banchan: item.banchan,
+              option: item.option,
+              quantity: item.quantity,
+              itemMemo: item.itemMemo,
+            ),
+          );
+
+          continue;
+        }
+
+        // 구매 옵션별 가격 및 내용량 변경 기록
+        if (item.unitPrice != latestOption.regularPrice ||
+            item.netWeight != latestOption.netWeight) {
           priceChanges.add(
             CartPriceChange(
-              productId: latestProduct.id,
+              productId: item.productId,
+              optionId: item.optionId,
               productName: latestProduct.name,
-              oldPrice: item.banchan.price,
-              newPrice: latestProduct.price,
+              oldPrice: item.unitPrice,
+              newPrice: latestOption.regularPrice,
+              oldNetWeight: item.netWeight,
+              newNetWeight: latestOption.netWeight,
               quantity: item.quantity,
             ),
           );
         }
 
-        // 기존 수량을 유지하면서 최신 상품 정보 반영
+        // 기존 수량 및 개별 요청사항 유지
         final updatedItem = CartItem(
           banchan: latestProduct,
+          option: latestOption,
           quantity: item.quantity,
+          itemMemo: item.itemMemo,
         );
 
         updatedItems.add(updatedItem);
 
-        // 판매중지 상품은 삭제하지 않고 유지
-        if (!latestProduct.isSaleEnabled) {
-          stoppedItems.add(
-            CartItem(banchan: latestProduct, quantity: item.quantity),
-          );
+        // 상품 또는 구매 옵션 판매중지 상태 확인
+        if (!updatedItem.isSaleEnabled) {
+          stoppedItems.add(updatedItem);
         }
       }
 
-      // 153-12-7-13-9-6-3-4-2단계:
-      // 숨김·삭제 상품 제거 결과를 먼저 저장
-      if (removedItems.isNotEmpty) {
-        await _saveCart(storageKey: key, itemsToSave: updatedItems);
-      }
-
-      // 저장 도중 로그인 계정 및 세션 변경 확인
-      final keyAfterSave = await _cartStorageKey();
-
-      if (_cartSessionVersion != sessionVersion || keyAfterSave != key) {
-        return accountChangedResult;
-      }
-
-      // 저장 성공 및 로그인 정보 확인 후
-      // 최신 장바구니 정보 반영
+      // 현재 장바구니와 저장 재시도가 같은 상품 목록을 사용하도록 반영한다.
       _items.clear();
       _items.addAll(updatedItems);
 
@@ -878,6 +1626,15 @@ class CartProvider with ChangeNotifier {
         removedItems: removedItems,
         priceChanges: priceChanges,
       );
+
+      if (removedItems.isNotEmpty) {
+        await _saveCart(storageKey: key, itemsToSave: updatedItems);
+      }
+
+      final keyAfterSave = await _cartStorageKey();
+      if (_cartSessionVersion != sessionVersion || keyAfterSave != key) {
+        return accountChangedResult;
+      }
 
       notifyListeners();
 
@@ -909,22 +1666,42 @@ class CartProvider with ChangeNotifier {
 
   List<CartItem> get items => List.unmodifiable(_items);
 
-  // 153-12-7-13-9-6-4-2단계:
-  // 현재 장바구니 판매중지 상품 목록
-  List<CartItem> get stoppedCartItems =>
-      List.unmodifiable(_items.where((item) => !item.banchan.isSaleEnabled));
+  // 153-12-7-13-10-3-5-4-3단계:
+  // 상품 및 구매 옵션 판매중지 상태 확인
+  List<CartItem> get stoppedCartItems => List.unmodifiable(
+    _items.where(
+      (item) =>
+          !item.banchan.isSaleEnabled || item.option?.isSaleEnabled == false,
+    ),
+  );
 
-  // 현재 장바구니 판매중지 상품 존재 여부
-  bool get hasStoppedCartItems =>
-      _items.any((item) => !item.banchan.isSaleEnabled);
+  // 판매중지 상품 또는 구매 옵션 존재 여부
+  bool get hasStoppedCartItems => stoppedCartItems.isNotEmpty;
+
+  // 구매 옵션 재선택이 필요한 품목
+  bool get hasUnselectedPurchaseOptions =>
+      _items.any((item) => !item.hasValidPurchaseOption);
 
   // 현재 장바구니 판매중지 상품 품목 수
   int get stoppedCartItemCount => stoppedCartItems.length;
+
+  // 153-12-7-13-10-3-5-1단계:
+  // 구매 옵션 주문 API 연동 완료 전 임시 주문 차단
+  static const bool _purchaseOptionOrderReady = true;
 
   // 153-12-7-13-9-6-4-5단계:
   // 장바구니 주문 차단 사유 통합 관리
 
   String? get cartOrderBlockReason {
+    if (_isConfirmingCartChanges) {
+      return '변경된 구매 옵션 정보를 저장하고 있어요.';
+    }
+
+    if (_pendingLogoutRecoveryMemberId != null) {
+      return '로그아웃을 다시 진행해 주세요.';
+    }
+    if (_isLoggingOut) return "로그아웃을 처리하고 있어요.";
+
     // 장바구니 복원 중 신규 주문 차단
     if (_isRestoringCart) {
       return '장바구니를 불러오고 있어요.';
@@ -960,14 +1737,24 @@ class CartProvider with ChangeNotifier {
       return '현재 주문할 수 없는 반찬이 있어요.';
     }
 
+    // 153-12-7-13-10-3-5-4-4-4단계:
+    // 구매 옵션 미지정 또는 유효하지 않은 품목 주문 차단
+    if (hasUnselectedPurchaseOptions) {
+      return '구매 옵션을 다시 선택해야 하는 반찬이 있어요.';
+    }
     // 판매중지 상품 보호
     if (hasStoppedCartItems) {
-      return '판매 준비중인 반찬이 있어요.';
+      return '판매 준비중인 품목이 있어요.';
     }
 
     // 상품별 주문 수량 보호
     if (_items.any((item) => item.quantity < 1 || item.quantity > 99)) {
       return '반찬 주문 수량을 확인해 주세요.';
+    }
+
+    // 구매 옵션 주문 API 연동 전 임시 보호
+    if (!_purchaseOptionOrderReady) {
+      return '구매 옵션 주문 기능을 준비하고 있어요.';
     }
 
     // 모든 조건 충족
@@ -981,6 +1768,9 @@ class CartProvider with ChangeNotifier {
   // 로그인 계정 변경 시 장바구니 갱신 상태 초기화
   void clearCartForAccountChange() {
     _cartSessionVersion++;
+
+    // 이전 회원의 로그아웃 복구 대기 정보 초기화
+    _clearPendingLogoutRecovery();
 
     // 이전 회원의 장바구니 저장 공간 연결 해제
     _activeCartStorageKey = null;
@@ -1003,6 +1793,94 @@ class CartProvider with ChangeNotifier {
     _items.clear();
 
     notifyListeners();
+  }
+
+  // 153-12-7-13-10-3-5-4-1단계:
+  // 고객이 선택한 구매 옵션별 장바구니 담기
+  // 성공 시 null, 실패 시 안내 메시지 반환
+  String? addPurchaseOption({
+    required Banchan banchan,
+    required ProductOption option,
+    int quantity = 1,
+  }) {
+    if (!canModifyCart) {
+      return '현재 장바구니를 변경할 수 없어요.';
+    }
+
+    // 상품 판매 상태 및 노출 상태 확인
+    if (!banchan.isVisible || !banchan.isSaleEnabled) {
+      return '현재 주문할 수 없는 반찬이에요.';
+    }
+
+    // 구매 옵션 정보 검증
+    if (option.id <= 0 ||
+        option.productId != banchan.id ||
+        option.regularPrice <= 0 ||
+        option.netWeight.trim().isEmpty) {
+      return '구매 옵션을 다시 확인해 주세요.';
+    }
+
+    if (!option.isSaleEnabled) {
+      return '현재 판매 준비 중인 구매 옵션이에요.';
+    }
+
+    // 구매 옵션별 주문 수량 검증
+    if (quantity < 1 || quantity > 99) {
+      return '구매 수량은 1개부터 99개까지 선택할 수 있어요.';
+    }
+
+    // 상품 ID 및 구매 옵션 ID 기준 기존 품목 확인
+    final itemKey = '${banchan.id}:${option.id}';
+
+    final index = _items.indexWhere((item) => item.itemKey == itemKey);
+
+    if (index >= 0) {
+      final existingItem = _items[index];
+
+      // 기존 장바구니 품목 상태 확인
+      if (!existingItem.isVisible ||
+          !existingItem.isSaleEnabled ||
+          !existingItem.hasValidPurchaseOption) {
+        return '장바구니의 구매 옵션 정보를 다시 확인해 주세요.';
+      }
+
+      // 고객이 확인한 구매 옵션 정보가 다른 경우
+      if (existingItem.unitPrice != option.regularPrice ||
+          existingItem.netWeight != option.netWeight) {
+        return '구매 옵션 정보가 변경되었어요. '
+            '장바구니를 확인해 주세요.';
+      }
+
+      // 미확인 변경 안내가 있는 구매 옵션
+      if (_pendingPriceChanges.containsKey(itemKey)) {
+        return '변경된 구매 옵션 정보를 먼저 확인해 주세요.';
+      }
+
+      // 구매 옵션별 최대 수량 보호
+      if (existingItem.quantity + quantity > 99) {
+        return '동일한 구매 옵션은 최대 99개까지 담을 수 있어요.';
+      }
+
+      // 동일 구매 옵션이면 기존 수량에 추가
+      existingItem.quantity += quantity;
+    } else {
+      // 다른 구매 옵션이면 독립 품목으로 추가
+      _items.add(
+        CartItem(banchan: banchan, option: option, quantity: quantity),
+      );
+    }
+
+    // 현재 수량 기준 변경 안내 갱신
+    _syncPendingPriceChanges();
+
+    // 기존 회원별 저장 보호 구조 사용
+    _saveCart().catchError((Object error) {
+      debugPrint('구매 옵션 장바구니 저장 실패: $error');
+    });
+
+    notifyListeners();
+
+    return null;
   }
 
   // 153-12-7-13-9-6-4-3단계:
@@ -1046,8 +1924,8 @@ class CartProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  // 153-12-7-13-9-6-4-3단계:
-  // 판매중지·숨김 상품 수량 증가 차단
+  // 153-12-7-13-10-3-5-4-2단계:
+  // 구매 옵션별 수량 증가 및 판매 상태 보호
   void increaseQuantity(int index) {
     if (!canModifyCart) return;
 
@@ -1055,25 +1933,34 @@ class CartProvider with ChangeNotifier {
 
     final item = _items[index];
 
-    // 판매중지 또는 숨김 상품 수량 증가 차단
-    if (!item.banchan.isSaleEnabled || !item.banchan.isVisible) {
+    // 구매 옵션 미지정 또는 유효하지 않은 품목 차단
+    if (!item.hasValidPurchaseOption) {
       return;
     }
 
-    // 상품별 최대 수량 보호
+    // 상품 및 구매 옵션 판매 상태 확인
+    if (!item.isVisible || !item.isSaleEnabled) {
+      return;
+    }
+
+    // 미확인 구매 옵션 변경 내역 보호
+    if (_pendingPriceChanges.containsKey(item.itemKey)) {
+      return;
+    }
+
+    // 구매 옵션별 최대 수량 보호
     if (item.quantity >= 99) {
       return;
     }
 
     item.quantity++;
 
-    // 현재 수량 기준 가격 변경 안내 갱신
     _syncPendingPriceChanges();
 
-    // 회원별 장바구니 저장 요청 먼저 등록
-    _saveCart();
+    _saveCart().catchError((Object error) {
+      debugPrint('장바구니 수량 저장 실패: $error');
+    });
 
-    // 저장 요청 등록 후 화면 갱신
     notifyListeners();
   }
 
@@ -1100,6 +1987,112 @@ class CartProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  // 153-12-7-13-10-3-5-4-4-1단계:
+  // 상품 및 구매 옵션 식별값 기준 장바구니 품목 삭제
+  Future<bool> removeCartItemsByKeys(Set<String> itemKeys) async {
+    if (!canModifyCart || itemKeys.isEmpty) {
+      return false;
+    }
+
+    final key = _activeCartStorageKey;
+
+    if (key == null) return false;
+
+    final sessionVersion = _cartSessionVersion;
+
+    final previousCount = _items.length;
+
+    _items.removeWhere((item) => itemKeys.contains(item.itemKey));
+
+    // 삭제할 품목이 없는 경우
+    if (_items.length == previousCount) {
+      return false;
+    }
+
+    // 삭제된 구매 옵션의 변경 안내 정리
+    _syncPendingPriceChanges();
+
+    final saveFuture = _saveCart(storageKey: key);
+
+    notifyListeners();
+
+    try {
+      await saveFuture;
+
+      return _cartSessionVersion == sessionVersion &&
+          _activeCartStorageKey == key;
+    } catch (e) {
+      debugPrint('장바구니 품목 삭제 저장 실패: $e');
+
+      return false;
+    }
+  }
+
+  // 구매 옵션 한 개만 개별 삭제
+  Future<bool> removeCartItem(String itemKey) {
+    return removeCartItemsByKeys({itemKey});
+  }
+
+  // 153-12-7-13-10-3-5-4-4-2단계:
+  // 구매 옵션별 개별 요청사항 수정 및 저장
+  Future<String?> updateItemMemo({
+    required String itemKey,
+    required String itemMemo,
+  }) async {
+    if (!canModifyCart) {
+      return '현재 장바구니를 변경할 수 없어요.';
+    }
+
+    final key = _activeCartStorageKey;
+
+    if (key == null) {
+      return '로그인 정보를 다시 확인해 주세요.';
+    }
+
+    final sessionVersion = _cartSessionVersion;
+
+    final index = _items.indexWhere((item) => item.itemKey == itemKey);
+
+    if (index < 0) {
+      return '장바구니 품목을 찾을 수 없어요.';
+    }
+
+    final memo = itemMemo.trim();
+
+    // 개별 요청사항 최대 200자 제한
+    if (memo.length > 200) {
+      return '요청사항은 200자 이내로 입력해 주세요.';
+    }
+
+    final item = _items[index];
+
+    // 기존 요청사항과 동일하면 추가 저장 생략
+    if (item.itemMemo == memo) {
+      return null;
+    }
+
+    item.itemMemo = memo;
+
+    final saveFuture = _saveCart(storageKey: key);
+
+    notifyListeners();
+
+    try {
+      await saveFuture;
+
+      if (_cartSessionVersion != sessionVersion ||
+          _activeCartStorageKey != key) {
+        return '로그인 정보가 변경되었어요.';
+      }
+
+      return null;
+    } catch (e) {
+      debugPrint('개별 요청사항 저장 실패: $e');
+
+      return '요청사항을 저장하지 못했어요. 다시 확인해 주세요.';
+    }
+  }
+
   // 149-7-41-11-6단계: 판매중지 상품 일괄 삭제
   // 153-12-7-13-9-6-4-4단계: 가격 변경 안내 정리
   Future<void> removeCartItemsByProductIds(Set<int> productIds) async {
@@ -1122,14 +2115,118 @@ class CartProvider with ChangeNotifier {
     await saveTask;
   }
 
-  int get totalPrice =>
-      _items.fold(0, (sum, item) => sum + item.banchan.price * item.quantity);
+  // 153-12-7-13-11-6-3-2단계:
+  // 고객이 최종 확인한 구매 옵션별 주문정보 고정
+  List<OrderItemRequest> captureConfirmedOrderItems() {
+    return List<OrderItemRequest>.unmodifiable(
+      _items.map((item) {
+        if (!item.hasValidPurchaseOption) {
+          throw StateError('구매 옵션을 다시 선택해 주세요.');
+        }
+
+        return OrderItemRequest(
+          id: item.productId,
+          optionId: item.optionId!,
+          quantity: item.quantity,
+          expectedPrice: item.unitPrice,
+          expectedNetWeight: item.netWeight,
+          itemMemo: item.itemMemo.trim(),
+        );
+      }),
+    );
+  }
+
+  // 153-12-7-13-11-6-3-2단계:
+  // 고객 확인 주문정보와 현재 구매 옵션별 장바구니 비교
+  bool matchesConfirmedOrderItems(List<OrderItemRequest> confirmedItems) {
+    if (_items.isEmpty || _items.length != confirmedItems.length) {
+      return false;
+    }
+
+    // 상품 ID 및 구매 옵션 ID 기준 비교
+    final confirmedByKey = <String, OrderItemRequest>{
+      for (final item in confirmedItems) item.itemKey: item,
+    };
+
+    // 고객 확인 주문 품목 중복 보호
+    if (confirmedByKey.length != confirmedItems.length) {
+      return false;
+    }
+
+    final currentKeys = <String>{};
+
+    for (final item in _items) {
+      // 정상 주문 가능 품목인지 재확인
+      if (!item.hasValidPurchaseOption ||
+          !item.isVisible ||
+          !item.isSaleEnabled ||
+          item.quantity < 1 ||
+          item.quantity > 99 ||
+          item.netWeight.length > 100 ||
+          item.itemMemo.trim().length > 200) {
+        return false;
+      }
+
+      // 현재 장바구니 구매 옵션 중복 보호
+      if (!currentKeys.add(item.itemKey)) {
+        return false;
+      }
+
+      final confirmed = confirmedByKey[item.itemKey];
+
+      // 고객이 확인한 구매 옵션 정보와 비교
+      if (confirmed == null ||
+          confirmed.id != item.productId ||
+          confirmed.optionId != item.optionId ||
+          confirmed.quantity != item.quantity ||
+          confirmed.expectedPrice != item.unitPrice ||
+          confirmed.expectedNetWeight != item.netWeight ||
+          confirmed.itemMemo != item.itemMemo.trim()) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  // 153-12-7-13-10-3-5-4-4-3단계:
+  // 고객이 선택한 구매 옵션 기준 상품 합계
+  int get totalPrice => _items.fold<int>(0, (sum, item) => sum + item.subtotal);
+
+  // 153-12-7-13-11-6-3-2단계:
+  // 전체 상품금액
+  int get productTotalPrice => totalPrice;
+
+  // 계좌이체 주문 배송비
+  int get deliveryFee => OrderPricing.calculateDeliveryFee(productTotalPrice);
+
+  // 배송비가 포함된 최종 결제금액
+  int get finalTotalPrice =>
+      OrderPricing.calculateTotalPrice(productTotalPrice);
+
+  // 무료배송 적용 여부
+  bool get isFreeDelivery =>
+      productTotalPrice >= OrderPricing.freeDeliveryThreshold;
+
+  // 무료배송까지 남은 상품금액
+  int get remainingForFreeDelivery => isFreeDelivery
+      ? 0
+      : OrderPricing.freeDeliveryThreshold - productTotalPrice;
 
   // 149-7-41-10단계: 장바구니 주문 실패 메시지 전달
   String? get lastOrderError => _orderService.lastOrderError;
 
+  // 실제 주문 접수 여부 불명확 상태 전달
+  bool get isOrderSubmissionUnknown => _orderService.isOrderSubmissionUnknown;
+
   Future<bool> placeOrderFromCartWithDetails({
     required String address,
+
+    // 주소검색 기반 신규 배송주소 정보
+    required String postalCode,
+    required String baseAddress,
+    required String detailAddress,
+
     required String depositor,
     required String recipientName,
     required String recipientPhone,
@@ -1139,7 +2236,19 @@ class CartProvider with ChangeNotifier {
     // CartScreen에서 확보한 주문 회원번호 및 JWT 전달
     required String expectedMemberId,
     required String expectedOrderToken,
+    required List<OrderItemRequest> confirmedItems,
+
+    // 153-12-7-13-11-6-3-3단계:
+    // 고객이 최종 확인한 주문금액
+    required int expectedProductTotalPrice,
+    required int expectedDeliveryFee,
+    required int expectedTotalPrice,
   }) async {
+    // 이미 진행 중인 주문의 상태를 초기화하지 않도록 보호
+    if (_isPlacingOrder) return false;
+
+    // 이전 주문 결과 초기화
+    _orderService.resetSubmissionState();
     // 153-12-7-13-9-6-4-5단계:
     // 공통 주문 가능 여부 확인
     final blockReason = cartOrderBlockReason;
@@ -1264,21 +2373,69 @@ class CartProvider with ChangeNotifier {
         return false;
       }
 
-      // 실제 주문 요청 데이터 생성
+      // 실제 주문 요청 직전 고객 확인 주문 데이터 검증
+      if (!matchesConfirmedOrderItems(confirmedItems)) {
+        debugPrint('장바구니 주문 차단: 고객 확인 주문 데이터 변경');
+        return false;
+      }
+
+      // 153-12-7-13-11-6-3-3단계:
+      // 고객 확인 주문 품목 기준 상품금액 재계산
+      final confirmedProductTotalPrice = confirmedItems.fold<int>(
+        0,
+        (sum, item) => sum + item.subtotal,
+      );
+
+      // 고객 확인 상품금액 기준 배송비 재계산
+      final confirmedDeliveryFee = OrderPricing.calculateDeliveryFee(
+        confirmedProductTotalPrice,
+      );
+
+      // 최종 결제금액 재계산
+      final confirmedTotalPrice =
+          confirmedProductTotalPrice + confirmedDeliveryFee;
+
+      // 고객이 확인한 금액과 실제 주문 품목의 금액 일치 검증
+      if (confirmedProductTotalPrice <= 0 ||
+          expectedProductTotalPrice != confirmedProductTotalPrice ||
+          expectedDeliveryFee != confirmedDeliveryFee ||
+          expectedTotalPrice != confirmedTotalPrice ||
+          productTotalPrice != expectedProductTotalPrice ||
+          deliveryFee != expectedDeliveryFee ||
+          finalTotalPrice != expectedTotalPrice) {
+        debugPrint('장바구니 주문 차단: 고객 확인 주문금액 변경');
+
+        return false;
+      }
+
+      // 153-12-7-13-11-6-3-3단계:
+      // 구매 옵션 및 고객 확인 주문금액을 포함한 주문 요청
       final request = OrderRequest(
         deliveryAddress: address.trim(),
+
+        // 주소검색 기반 배송주소 전달
+        postalCode: postalCode.trim(),
+        baseAddress: baseAddress.trim(),
+        detailAddress: detailAddress.trim(),
+
         depositorName: depositor.trim(),
         recipientName: recipientName.trim(),
         recipientPhone: recipientPhone.trim(),
+
+        // 전체 주문 요청사항
         orderMemo: orderMemo.trim(),
-        items: _items
-            .map(
-              (item) => OrderItemRequest(
-                id: item.banchan.id,
-                quantity: item.quantity,
-              ),
-            )
-            .toList(),
+
+        // 고객이 최종 확인한 전체 상품금액
+        expectedProductTotalPrice: expectedProductTotalPrice,
+
+        // 고객이 최종 확인한 배송비
+        expectedDeliveryFee: expectedDeliveryFee,
+
+        // 고객이 최종 확인한 결제금액
+        expectedTotalPrice: expectedTotalPrice,
+
+        // 구매 옵션별 주문 품목 및 개별 요청사항
+        items: List<OrderItemRequest>.unmodifiable(confirmedItems),
       );
 
       // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-6단계:

@@ -12,6 +12,8 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'dart:typed_data';
 
 import '../services/api_config.dart';
+import '../models/delivery_address_model.dart';
+import '../widgets/delivery_address_fields.dart';
 
 class OrderListScreen extends StatefulWidget {
   final VoidCallback? onViewAllProducts;
@@ -241,29 +243,76 @@ class OrderListScreenState extends State<OrderListScreen> {
     }
   }
 
-  Future<void> _updateAddress(int orderId, String newAddress) async {
+  // 주소검색 기반 배송주소 변경 API
+  Future<String?> _updateAddress(
+    int orderId,
+    DeliveryAddress address,
+    String expectedToken,
+  ) async {
+    if (!address.isValid) {
+      return '주소검색을 통해 정확한 배송주소를 선택해 주세요.';
+    }
+
     try {
-      final response = await http.patch(
-        Uri.parse('$baseUrl/$orderId/delivery_address'),
-        headers: {
-          "Content-Type": "application/json",
-          'Authorization': 'Bearer ${await _savedToken()}',
-        },
-        body: jsonEncode({"delivery_address": newAddress}),
-      );
+      final currentToken = await _savedToken();
+
+      if (currentToken.isEmpty || currentToken != expectedToken) {
+        return '로그인 정보가 변경되었어요.\n'
+            '창을 닫고 다시 시도해 주세요.';
+      }
+
+      if (!mounted) {
+        return '주문 화면이 종료되었습니다.';
+      }
+
+      final response = await http
+          .patch(
+            Uri.parse('$baseUrl/$orderId/delivery_address'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $expectedToken',
+            },
+            body: jsonEncode({
+              'postalCode': address.postalCode.trim(),
+              'baseAddress': address.baseAddress.trim(),
+              'detailAddress': address.detailAddress.trim(),
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
 
       if (response.statusCode == 200) {
-        setState(() {
-          _orderFuture = _fetchOrders(); // 성공 시 장부 새로고침
-        });
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('배송지 주소가 똑부러지게 변경되었어유!')));
-      } else {
-        debugPrint('❌ 주소 변경 실패: ${response.statusCode}');
+        return null;
       }
+
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        return '배송주소를 변경할 권한이 없거나 '
+            '로그인 정보가 만료되었어요.';
+      }
+
+      if (response.statusCode >= 500) {
+        return '배송주소 변경 결과를 확인하지 못했어요.\n'
+            '창을 닫고 주문내역을 새로고침해 주세요.';
+      }
+
+      try {
+        final data = jsonDecode(utf8.decode(response.bodyBytes));
+
+        if (data is Map &&
+            data['message'] is String &&
+            data['message'].toString().trim().isNotEmpty) {
+          return data['message'].toString();
+        }
+      } catch (_) {
+        // 서버 오류 응답이 JSON이 아닌 경우 기본 안내 사용
+      }
+
+      return '배송주소를 변경하지 못했어요.\n'
+          '주문 상태를 다시 확인해 주세요.';
     } catch (e) {
-      debugPrint('❌ 주소 변경 통신 에러: $e');
+      debugPrint('배송주소 변경 통신 오류: ${e.runtimeType}');
+
+      return '배송주소 변경 결과를 확인하지 못했어요.\n'
+          '창을 닫고 주문내역을 새로고침해 주세요.';
     }
   }
 
@@ -308,39 +357,223 @@ class OrderListScreenState extends State<OrderListScreen> {
     );
   }
 
-  void _showAddressDialog(int orderId, String currentAddress) {
-    final TextEditingController addressController = TextEditingController(
-      text: currentAddress,
+  // 고객 및 관리자 공통 배송주소 변경 팝업
+  Future<void> _showAddressDialog(
+    int orderId,
+    Map<String, dynamic> order,
+  ) async {
+    final expectedToken = await _savedToken();
+
+    if (!mounted) return;
+
+    if (expectedToken.isEmpty) {
+      _showErrorDialog('로그인 정보를 확인해 주세요.');
+      return;
+    }
+
+    final currentAddress = DeliveryAddress.fromJson(order);
+
+    final postalCodeController = TextEditingController(
+      text: currentAddress.isValid ? currentAddress.postalCode : '',
     );
 
-    showDialog(
+    final baseAddressController = TextEditingController(
+      text: currentAddress.isValid ? currentAddress.baseAddress : '',
+    );
+
+    final detailAddressController = TextEditingController(
+      text: currentAddress.isValid ? currentAddress.detailAddress : '',
+    );
+
+    final legacyAddress = order['deliveryAddress']?.toString() ?? '';
+
+    bool isSaving = false;
+    bool requiresRefresh = false;
+
+    final navigator = Navigator.of(context, rootNavigator: true);
+
+    final route = DialogRoute<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('🚚 배송지 주소 변경'),
-        content: TextField(
-          controller: addressController,
-          decoration: const InputDecoration(
-            hintText: "새 주소를 입력하셔요",
-            border: OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            child: const Text('취소'),
-            onPressed: () => Navigator.of(ctx).pop(),
-          ),
-          TextButton(
-            child: const Text('변경하기', style: TextStyle(color: Colors.orange)),
-            onPressed: () {
-              if (addressController.text.trim().isNotEmpty) {
-                Navigator.of(ctx).pop();
-                _updateAddress(orderId, addressController.text.trim());
-              }
-            },
-          ),
-        ],
+      barrierDismissible: false,
+      builder: (routeContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          return PopScope(
+            canPop: !isSaving,
+            child: AlertDialog(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
+              title: const Text(
+                '🚚 배송지 주소 변경',
+                style: TextStyle(
+                  color: Color(0xFF244C3A),
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              content: SizedBox(
+                width: 420,
+                child: SingleChildScrollView(
+                  child: DeliveryAddressFields(
+                    postalCodeController: postalCodeController,
+                    baseAddressController: baseAddressController,
+                    detailAddressController: detailAddressController,
+                    enabled: !isSaving && !requiresRefresh,
+                    legacyAddress: legacyAddress,
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: isSaving
+                      ? null
+                      : () {
+                          Navigator.of(dialogContext).pop(false);
+                        },
+                  child: Text(
+                    requiresRefresh ? '닫기' : '취소',
+                    style: const TextStyle(color: Color(0xFF244C3A)),
+                  ),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF244C3A),
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: isSaving || requiresRefresh
+                      ? null
+                      : () async {
+                          if (isSaving || requiresRefresh) {
+                            return;
+                          }
+
+                          FocusScope.of(dialogContext).unfocus();
+
+                          final selectedAddress = DeliveryAddress(
+                            postalCode: postalCodeController.text.trim(),
+                            baseAddress: baseAddressController.text.trim(),
+                            detailAddress: detailAddressController.text.trim(),
+                          );
+
+                          setDialogState(() {
+                            isSaving = true;
+                          });
+
+                          try {
+                            final error = await _updateAddress(
+                              orderId,
+                              selectedAddress,
+                              expectedToken,
+                            );
+
+                            if (!mounted || !dialogContext.mounted) {
+                              return;
+                            }
+
+                            if (ModalRoute.of(dialogContext)?.isCurrent !=
+                                true) {
+                              return;
+                            }
+
+                            if (error == null) {
+                              Navigator.of(dialogContext).pop(true);
+                              return;
+                            }
+
+                            // 저장 결과가 불명확한 경우
+                            // 즉시 재요청하지 않고 주문내역 확인
+                            if (error.contains('결과를 확인하지 못했어요') ||
+                                error.contains('로그인 정보가 변경되었어요')) {
+                              requiresRefresh = true;
+                            }
+
+                            final errorRoute = DialogRoute<void>(
+                              context: dialogContext,
+                              barrierDismissible: false,
+                              builder: (errorContext) => PopScope(
+                                canPop: false,
+                                child: AlertDialog(
+                                  title: const Text(
+                                    '배송주소 변경 안내',
+                                    style: TextStyle(
+                                      color: Color(0xFF244C3A),
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                  content: Text(error),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () {
+                                        Navigator.of(errorContext).pop();
+                                      },
+                                      child: const Text('확인'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+
+                            await navigator.push(errorRoute);
+                            await errorRoute.completed;
+                          } finally {
+                            if (mounted &&
+                                dialogContext.mounted &&
+                                ModalRoute.of(dialogContext)?.isCurrent ==
+                                    true) {
+                              setDialogState(() {
+                                isSaving = false;
+                              });
+                            } else {
+                              isSaving = false;
+                            }
+                          }
+                        },
+                  child: Text(isSaving ? '저장 중...' : '변경하기'),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
+
+    bool? changed;
+
+    try {
+      changed = await navigator.push(route);
+      await route.completed;
+    } finally {
+      postalCodeController.dispose();
+      baseAddressController.dispose();
+      detailAddressController.dispose();
+
+      debugPrint('배송주소 변경 컨트롤러 3개 해제 완료');
+    }
+
+    if (!mounted) return;
+
+    final currentToken = await _savedToken();
+
+    if (!mounted) return;
+
+    if (currentToken != expectedToken) {
+      await refreshOrders();
+      return;
+    }
+
+    if (changed == true || requiresRefresh) {
+      await refreshOrders();
+    }
+
+    if (!mounted) return;
+
+    if (changed == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('배송지 주소가 똑부러지게 변경되었어유!'),
+          backgroundColor: Color(0xFF244C3A),
+        ),
+      );
+    }
   }
 
   void _showNameDialog(int orderId, String currentAddress) {
@@ -1399,7 +1632,7 @@ class OrderListScreenState extends State<OrderListScreen> {
                                       ),
                                       onPressed: () => _showAddressDialog(
                                         orderId,
-                                        order['deliveryAddress'] ?? '',
+                                        Map<String, dynamic>.from(order),
                                       ),
                                       child: const Text(
                                         ' [배송지 변경]',
@@ -2171,19 +2404,34 @@ class _DailyProductSummaryScreenState extends State<DailyProductSummaryScreen> {
         TextCellValue('메모4'),
       ]);
 
-      // 2행부터 한진택배 수령인 정보 입력
+      // 2행부터 한진택배 실제 수령인 정보 입력
       for (final order in orders) {
-        final receiverName = order['memberName']?.toString().trim() ?? '';
-        final receiverPhone =
-            order['memberPhoneNumber']?.toString().trim() ?? '';
+        final receiverName = order['recipientName']?.toString().trim() ?? '';
+
+        final receiverPhone = order['recipientPhone']?.toString().trim() ?? '';
+
+        final receiverPostalCode = order['postalCode']?.toString().trim() ?? '';
+
         final receiverAddress =
             order['deliveryAddress']?.toString().trim() ?? '';
 
-        // 필수 배송정보가 없는 주문은 누락 방지를 위해 오류 표시
+        // 필수 배송정보 누락 방지
         if (receiverName.isEmpty ||
             receiverPhone.isEmpty ||
             receiverAddress.isEmpty) {
-          throw Exception('주문번호 ${order['id']}: 받는 사람 이름, 전화번호 또는 주소가 없습니다.');
+          throw Exception(
+            '주문번호 ${order['id']}: '
+            '받는 사람 이름, 전화번호 또는 주소가 없습니다.',
+          );
+        }
+
+        // 우편번호가 입력된 경우 형식 검증
+        if (receiverPostalCode.isNotEmpty &&
+            !RegExp(r'^[0-9]{5}$').hasMatch(receiverPostalCode)) {
+          throw Exception(
+            '주문번호 ${order['id']}: '
+            '우편번호를 확인해 주세요.',
+          );
         }
 
         hanjinSheet.appendRow([
@@ -2191,7 +2439,7 @@ class _DailyProductSummaryScreenState extends State<DailyProductSummaryScreen> {
           TextCellValue(receiverPhone), // B: 받으시는 분 전화
           TextCellValue(''), // C
           TextCellValue(''), // D
-          TextCellValue(''), // E
+          TextCellValue(receiverPostalCode), // E: 받는분우편번호
           TextCellValue(receiverAddress), // F: 받는분총주소
           TextCellValue(''), // G
           TextCellValue(''), // H
