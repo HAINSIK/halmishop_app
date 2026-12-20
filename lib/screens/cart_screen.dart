@@ -337,7 +337,9 @@ class _CartScreenState extends State<CartScreen> {
           ),
         ),
         const SizedBox(width: 8),
-        Flexible(
+
+        // 금액 표시 영역을 확장하여 우측 끝 정렬
+        Expanded(
           child: Text(
             amount,
             textAlign: TextAlign.right,

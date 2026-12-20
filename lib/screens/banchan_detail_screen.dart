@@ -170,26 +170,6 @@ class _BanchanDetailScreenState extends State<BanchanDetailScreen> {
       return;
     }
 
-    // 구매 옵션별 개별 요청사항 길이 검증
-    if (itemMemoController.text.trim().length > 200) {
-      await _showDirectOrderErrorDialog(
-        dialogContext,
-        '반찬 개별 요청사항은 200자 이내로 입력해 주세요.',
-      );
-
-      return;
-    }
-
-    // 전체 주문 요청사항 길이 검증
-    if (orderRequestController.text.trim().length > 200) {
-      await _showDirectOrderErrorDialog(
-        dialogContext,
-        '전체 주문 요청사항은 200자 이내로 입력해 주세요.',
-      );
-
-      return;
-    }
-
     FocusScope.of(deliveryContext).unfocus();
 
     final navigator = Navigator.of(deliveryContext, rootNavigator: true);
@@ -414,7 +394,9 @@ class _BanchanDetailScreenState extends State<BanchanDetailScreen> {
           ),
         ),
         const SizedBox(width: 8),
-        Flexible(
+
+        // 금액 표시 영역 우측 끝 정렬
+        Expanded(
           child: Text(
             amount,
             textAlign: TextAlign.right,
@@ -2087,6 +2069,33 @@ class _BanchanDetailScreenState extends State<BanchanDetailScreen> {
                                                       await _showDirectOrderErrorDialog(
                                                         dialogContext,
                                                         '받으시는 분의 휴대폰 번호를 정확히 입력해 주세요.',
+                                                      );
+
+                                                      return;
+                                                    }
+
+                                                    // 구매 옵션별 개별 요청사항 길이 검증
+                                                    if (itemMemoController.text
+                                                            .trim()
+                                                            .length >
+                                                        200) {
+                                                      await _showDirectOrderErrorDialog(
+                                                        dialogContext,
+                                                        '반찬 개별 요청사항은 200자 이내로 입력해 주세요.',
+                                                      );
+
+                                                      return;
+                                                    }
+
+                                                    // 전체 주문 요청사항 길이 검증
+                                                    if (orderRequestController
+                                                            .text
+                                                            .trim()
+                                                            .length >
+                                                        200) {
+                                                      await _showDirectOrderErrorDialog(
+                                                        dialogContext,
+                                                        '전체 주문 요청사항은 200자 이내로 입력해 주세요.',
                                                       );
 
                                                       return;

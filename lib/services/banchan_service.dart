@@ -265,6 +265,106 @@ class BanchanService {
     }
   }
 
+  // 153-13-4-1단계: 상품 삭제 실패 메시지
+  String? lastDeleteProductError;
+
+  // 153-13-4-1단계: 관리자 상품 전체 삭제 API
+  Future<bool> deleteProduct({required int productId}) async {
+    lastDeleteProductError = null;
+
+    if (productId <= 0) {
+      lastDeleteProductError = '올바른 상품 ID가 아닙니다.';
+      return false;
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('jwt_token');
+
+      if (token == null || token.isEmpty) {
+        lastDeleteProductError = '로그인 정보가 없습니다. 다시 로그인해 주세요.';
+        return false;
+      }
+
+      final response = await http
+          .delete(
+            Uri.parse('$baseUrl/$productId'),
+            headers: {'Authorization': 'Bearer $token'},
+          )
+          .timeout(const Duration(seconds: 15));
+
+      // 정상 삭제
+      if (response.statusCode == 200) {
+        debugPrint('상품 삭제 성공: 상품 ID $productId');
+        return true;
+      }
+
+      // 응답 상태별 기본 오류 메시지
+      switch (response.statusCode) {
+        case 400:
+          lastDeleteProductError = '올바른 상품 ID가 아닙니다.';
+          break;
+
+        case 401:
+          lastDeleteProductError = '로그인이 만료되었습니다. 다시 로그인해 주세요.';
+          break;
+
+        case 403:
+          lastDeleteProductError = '관리자만 상품을 삭제할 수 있습니다.';
+          break;
+
+        case 404:
+          lastDeleteProductError = '존재하지 않는 상품입니다.';
+          break;
+
+        case 409:
+          lastDeleteProductError =
+              '주문 이력이 있는 상품은 삭제할 수 없습니다. '
+              '고객 숨김 기능을 이용해주세요.';
+          break;
+
+        default:
+          lastDeleteProductError =
+              '상품 삭제 결과를 확인하지 못했습니다. '
+              '상품 목록을 다시 확인해 주세요.';
+      }
+
+      // 서버에서 전달한 상세 오류 메시지 확인
+      final responseBody = utf8.decode(response.bodyBytes);
+
+      if (response.statusCode < 500) {
+        try {
+          final errorData = jsonDecode(responseBody);
+
+          if (errorData is Map<String, dynamic>) {
+            final message = errorData['message']?.toString().trim();
+
+            if (message != null && message.isNotEmpty) {
+              lastDeleteProductError = message;
+            }
+          }
+        } catch (_) {
+          // JSON 응답이 아니면 기본 메시지 유지
+        }
+      }
+
+      debugPrint(
+        '상품 삭제 실패 (${response.statusCode}): '
+        '$responseBody',
+      );
+
+      return false;
+    } catch (e) {
+      lastDeleteProductError =
+          '상품 삭제 결과를 확인하지 못했습니다. '
+          '상품 목록을 다시 확인해 주세요.';
+
+      debugPrint('상품 삭제 통신 오류: $e');
+
+      return false;
+    }
+  }
+
   // 148-5-9-3-5단계: 상품 상세사진 업로드
   Future<bool> uploadProductDetailImage({
     required int productId,
@@ -576,6 +676,128 @@ class BanchanService {
       debugPrint('반찬 목록 조회 중 오류: $e');
 
       return [];
+    }
+  }
+
+  // 153-14-5-1단계: 상품 일괄 노출 설정 실패 메시지
+  String? lastVisibilitySetupError;
+
+  // 153-14-5-2단계: 관리자 상품 일괄 노출·숨김 저장
+  Future<bool> saveProductVisibility(Map<int, bool> visibilityChanges) async {
+    lastVisibilitySetupError = null;
+
+    // 변경 대상 검증
+    if (visibilityChanges.isEmpty) {
+      lastVisibilitySetupError = '변경할 상품이 없습니다.';
+      return false;
+    }
+
+    if (visibilityChanges.keys.any((id) => id <= 0)) {
+      lastVisibilitySetupError = '올바르지 않은 상품이 포함되어 있습니다.';
+      return false;
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('jwt_token');
+
+      if (token == null || token.isEmpty) {
+        lastVisibilitySetupError = '로그인 정보가 없습니다. 다시 로그인해 주세요.';
+        return false;
+      }
+
+      // 변경된 상품만 서버에 전달
+      final requestBody = visibilityChanges.entries
+          .map((entry) => {'productId': entry.key, 'visible': entry.value})
+          .toList();
+
+      final response = await http
+          .put(
+            Uri.parse('$baseUrl/visibility-setup'),
+            headers: {
+              'Content-Type': 'application/json; charset=UTF-8',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode(requestBody),
+          )
+          .timeout(const Duration(seconds: 15));
+
+      // 정상 저장
+      if (response.statusCode == 200) {
+        debugPrint(
+          '상품 일괄 노출 설정 저장 성공: '
+          '${visibilityChanges.length}개 요청',
+        );
+
+        return true;
+      }
+
+      // 응답 상태별 기본 오류 메시지
+      switch (response.statusCode) {
+        case 400:
+          lastVisibilitySetupError = '상품 노출 설정 정보를 확인해 주세요.';
+          break;
+
+        case 401:
+          lastVisibilitySetupError = '로그인이 만료되었습니다. 다시 로그인해 주세요.';
+          break;
+
+        case 403:
+          lastVisibilitySetupError = '관리자 권한이 필요합니다.';
+          break;
+
+        case 404:
+          lastVisibilitySetupError =
+              '삭제되었거나 존재하지 않는 상품이 있습니다. '
+              '상품 목록을 다시 확인해 주세요.';
+          break;
+
+        case 409:
+          lastVisibilitySetupError =
+              '상품 상태가 변경되었습니다. '
+              '상품 목록을 다시 확인해 주세요.';
+          break;
+
+        default:
+          lastVisibilitySetupError =
+              '상품 노출 설정 결과를 확인하지 못했습니다. '
+              '상품 목록을 다시 확인해 주세요.';
+      }
+
+      // 서버에서 전달한 상세 오류 메시지 확인
+      final responseBody = utf8.decode(response.bodyBytes);
+
+      if (response.statusCode < 500) {
+        try {
+          final errorData = jsonDecode(responseBody);
+
+          if (errorData is Map<String, dynamic>) {
+            final message = errorData['message']?.toString().trim();
+
+            if (message != null && message.isNotEmpty) {
+              lastVisibilitySetupError = message;
+            }
+          }
+        } catch (_) {
+          // JSON 응답이 아니면 기본 오류 메시지 유지
+        }
+      }
+
+      debugPrint(
+        '상품 일괄 노출 설정 실패 '
+        '(${response.statusCode}): $responseBody',
+      );
+
+      return false;
+    } catch (e) {
+      // 통신 실패 시 실제 저장 여부를 단정하지 않음
+      lastVisibilitySetupError =
+          '상품 노출 설정 결과를 확인하지 못했습니다. '
+          '상품 목록을 다시 확인해 주세요.';
+
+      debugPrint('상품 일괄 노출 설정 통신 오류: $e');
+
+      return false;
     }
   }
 

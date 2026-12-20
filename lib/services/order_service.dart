@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/order_model.dart';
+import '../models/production_summary_model.dart';
 import 'api_config.dart';
 
 // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-3-1단계:
@@ -228,6 +229,116 @@ class OrderService {
       if (_submissionStatus == OrderSubmissionStatus.processing) {
         _submissionStatus = OrderSubmissionStatus.unknown;
       }
+    }
+  }
+
+  // 153-12-12-4-3단계:
+  // 관리자 생산 및 포장 상세 집계 조회
+  Future<ProductionSummary> fetchProductionSummary({
+    String scope = 'UNSHIPPED',
+    DateTime? date,
+  }) async {
+    // 조회 방식 검증
+    if (scope != 'UNSHIPPED' && scope != 'DAILY') {
+      throw ArgumentError('올바르지 않은 생산 집계 조회 방식입니다.');
+    }
+
+    // 날짜별 조회 시 날짜 필수
+    if (scope == 'DAILY' && date == null) {
+      throw ArgumentError('집계 날짜를 선택해 주세요.');
+    }
+
+    // API 요청 파라미터
+    final queryParameters = <String, String>{'scope': scope};
+
+    String? requestedDate;
+
+    // 날짜별 집계 요청
+    if (scope == 'DAILY' && date != null) {
+      final year = date.year.toString().padLeft(4, '0');
+      final month = date.month.toString().padLeft(2, '0');
+      final day = date.day.toString().padLeft(2, '0');
+
+      requestedDate = '$year-$month-$day';
+
+      queryParameters['date'] = requestedDate;
+    }
+
+    final uri = Uri.parse('$baseUrl/production-summary')
+        .replace(queryParameters: queryParameters);
+
+    // 기존 JWT 인증 헤더 재사용
+    final headers = await _headers();
+
+    try {
+      final response = await http
+          .get(uri, headers: headers)
+          .timeout(const Duration(seconds: 15));
+
+      final statusCode = response.statusCode;
+
+      debugPrint('생산 집계 응답 HTTP 상태 코드: $statusCode');
+
+      // 인증 만료 및 관리자 권한 보호
+      if (statusCode == 401) {
+        throw StateError('로그인이 필요합니다. 다시 로그인해 주세요.');
+      }
+
+      if (statusCode == 403) {
+        throw StateError('사장님 권한이 필요합니다.');
+      }
+
+      if (statusCode == 400) {
+        throw StateError('생산 집계 조회 조건을 다시 확인해 주세요.');
+      }
+
+      if (statusCode != 200) {
+        throw StateError('생산 집계 정보를 불러오지 못했습니다.');
+      }
+
+      // 한글 응답 데이터 보호
+      final responseBody = utf8.decode(response.bodyBytes);
+
+      final decoded = jsonDecode(responseBody);
+
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('올바르지 않은 생산 집계 응답입니다.');
+      }
+
+      final summary = ProductionSummary.fromJson(decoded);
+
+      // 요청한 조회 방식과 실제 응답 비교
+      if (summary.scope != scope) {
+        throw const FormatException('생산 집계 조회 방식이 일치하지 않습니다.');
+      }
+
+      // 요청한 날짜와 실제 응답 날짜 비교
+      if (summary.date != requestedDate) {
+        throw const FormatException('생산 집계 조회 날짜가 일치하지 않습니다.');
+      }
+
+      // 조회 결과 반환
+      return summary;
+    } on TimeoutException {
+      throw StateError(
+        '생산 집계 응답이 지연되고 있습니다. '
+        '잠시 후 다시 시도해 주세요.',
+      );
+    } on http.ClientException {
+      throw StateError(
+        '서버에 연결하지 못했습니다. '
+        '인터넷 연결을 확인해 주세요.',
+      );
+    } on FormatException {
+      throw StateError(
+        '생산 집계 데이터가 올바르지 않습니다. '
+        '다시 조회해 주세요.',
+      );
+    } on TypeError {
+      throw StateError(
+        '생산 집계 데이터 형식이 올바르지 않습니다. '
+        '다시 조회해 주세요.',
+      );
     }
   }
 }

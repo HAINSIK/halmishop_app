@@ -9,6 +9,8 @@ import 'admin_notice_screen.dart';
 import 'admin_banner_screen.dart';
 import 'product_manage_screen.dart';
 import 'admin_product_bulk_upload_screen.dart';
+// 153-14-7-1단계: 상품 일괄 노출 관리 화면 연결
+import 'product_visibility_admin_screen.dart';
 
 // 149-2-1단계: 젊은할미 관리자센터 메인 화면
 class AdminDashboardScreen extends StatelessWidget {
@@ -78,6 +80,14 @@ class AdminDashboardScreen extends StatelessWidget {
               icon: Icons.inventory_2_outlined,
               title: '상품 수정·관리',
               subtitle: '등록된 상품 정보 및 이미지 관리',
+            ),
+
+            // 153-14-7-2단계: 상품 일괄 노출 관리 메뉴
+            _buildMenuTile(
+              context: context,
+              icon: Icons.visibility_outlined,
+              title: '상품 노출 관리',
+              subtitle: '고객에게 보여줄 상품 일괄 노출·숨김 설정',
             ),
 
             _buildMenuTile(
@@ -168,6 +178,14 @@ class AdminDashboardScreen extends StatelessWidget {
               context,
               MaterialPageRoute(
                 builder: (context) => const ProductManageScreen(),
+              ),
+            );
+          } else if (title == '상품 노출 관리') {
+            // 153-14-7-3단계: 상품 노출 관리 화면 이동
+            await Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (context) => const ProductVisibilityAdminScreen(),
               ),
             );
           } else if (title == '라이브 상품 관리') {

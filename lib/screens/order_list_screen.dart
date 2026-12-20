@@ -2,12 +2,16 @@ import 'dart:convert';
 
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/material.dart' hide BorderStyle, Border;
+import 'package:flutter/material.dart' as ui show Border;
 import 'package:flutter/painting.dart' as painting;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:excel/excel.dart';
 import 'package:file_saver/file_saver.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+
+import '../models/production_summary_model.dart';
+import '../services/order_service.dart';
 
 import 'dart:typed_data';
 
@@ -687,6 +691,235 @@ class OrderListScreenState extends State<OrderListScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  // 153-12-7-13-11-8-2-1단계: 주문내역 숫자 변환
+  int? _readOrderNumber(dynamic value) {
+    if (value is int) return value;
+
+    return int.tryParse(value?.toString() ?? '');
+  }
+
+  // 주문금액 천 단위 쉼표 표시
+  String _formatOrderPrice(int price) {
+    return price.toString().replaceAllMapped(
+      RegExp(r'\B(?=(\d{3})+(?!\d))'),
+      (match) => ',',
+    );
+  }
+
+  // 주문금액 표시
+  String _orderMoney(int? price) {
+    if (price == null) return '정보 없음';
+
+    return '${_formatOrderPrice(price)}원';
+  }
+
+  // 구매 옵션별 주문 품목 표시
+  Widget _buildOrderedItem(Map<String, dynamic> item) {
+    final productName = item['productName']?.toString() ?? '상품명 없음';
+
+    final quantity = _readOrderNumber(item['quantity']);
+    final price = _readOrderNumber(item['price']);
+
+    final netWeight = item['netWeight']?.toString().trim() ?? '';
+
+    final itemMemo = item['itemMemo']?.toString().trim() ?? '';
+
+    final int? subtotal = price != null && quantity != null
+        ? price * quantity
+        : null;
+
+    final optionDescription = [
+      _orderMoney(price),
+      if (netWeight.isNotEmpty) netWeight,
+    ].join(' / ');
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            productName,
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+              color: Color(0xFF244C3A),
+            ),
+          ),
+
+          const SizedBox(height: 6),
+
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  '$optionDescription × '
+                  '${quantity ?? '-'}개',
+                  style: const TextStyle(
+                    fontSize: 14,
+                    color: Color(0xFF607568),
+                  ),
+                ),
+              ),
+
+              const SizedBox(width: 8),
+
+              Expanded(
+                child: Text(
+                  _orderMoney(subtotal),
+                  textAlign: TextAlign.right,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF244C3A),
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          if (itemMemo.isNotEmpty) ...[
+            const SizedBox(height: 8),
+
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF8EC),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '개별 요청사항',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF795622),
+                    ),
+                  ),
+
+                  const SizedBox(height: 4),
+
+                  Text(
+                    itemMemo,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.5,
+                      color: Color(0xFF444444),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 6),
+
+          const Divider(height: 12, color: Color(0xFFE2E8DF)),
+        ],
+      ),
+    );
+  }
+
+  // 주문금액 항목별 표시
+  Widget _buildOrderAmountRow(
+    String label,
+    String amount, {
+    bool emphasized = false,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: emphasized ? 15 : 13,
+                fontWeight: emphasized ? FontWeight.bold : FontWeight.normal,
+                color: const Color(0xFF244C3A),
+              ),
+            ),
+          ),
+
+          const SizedBox(width: 8),
+
+          Expanded(
+            child: Text(
+              amount,
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                fontSize: emphasized ? 20 : 14,
+                fontWeight: FontWeight.bold,
+                color: emphasized
+                    ? const Color(0xFFF47B08)
+                    : const Color(0xFF244C3A),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // 153-12-7-13-11-8-2-2단계:
+  // 주문 당시 저장된 상품금액 및 배송비 표시
+  Widget _buildOrderAmountSummary(Map<String, dynamic> order) {
+    final productTotalPrice = _readOrderNumber(order['productTotalPrice']);
+
+    final deliveryFee = _readOrderNumber(order['deliveryFee']);
+
+    final totalPrice = _readOrderNumber(order['totalPrice']);
+
+    final hasDeliveryBreakdown =
+        productTotalPrice != null && deliveryFee != null;
+
+    final isBankTransfer = order['paymentMethod'] == 'BANK_TRANSFER';
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8F4E9),
+        borderRadius: BorderRadius.circular(10),
+        border: painting.Border.all(color: const Color(0xFFE2E8DF)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (hasDeliveryBreakdown) ...[
+            _buildOrderAmountRow('전체 상품금액', _orderMoney(productTotalPrice)),
+
+            _buildOrderAmountRow(
+              '배송비',
+              deliveryFee == 0 ? '무료배송' : _orderMoney(deliveryFee),
+            ),
+
+            const Divider(height: 20, color: Color(0xFFD7DDD5)),
+          ],
+
+          _buildOrderAmountRow(
+            isBankTransfer ? '최종 입금금액' : '총 주문금액',
+            _orderMoney(totalPrice),
+            emphasized: true,
+          ),
+
+          if (!hasDeliveryBreakdown) ...[
+            const SizedBox(height: 4),
+
+            const Text(
+              '상품금액 및 배송비 구분 정보가 없는 주문입니다.',
+              style: TextStyle(fontSize: 11, color: Color(0xFF607568)),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -1380,7 +1613,8 @@ class OrderListScreenState extends State<OrderListScreen> {
                                           content: Text(
                                             '주문번호: #$orderId\n'
                                             '입금자명: ${order['depositorName'] ?? '정보 없음'}\n'
-                                            '주문금액: ${order['totalPrice'] ?? 0}원\n\n'
+                                            '최종 입금금액: '
+                                            '${_orderMoney(_readOrderNumber(order['totalPrice']))}\n\n'
                                             '실제 은행 계좌에서 입금자명과 금액을 확인하셨나요?\n\n'
                                             '확정하면 결제상태가 PAID로 변경되고 '
                                             '주문상태가 입금확인으로 변경됩니다.',
@@ -1529,6 +1763,8 @@ class OrderListScreenState extends State<OrderListScreen> {
 
                               const Divider(height: 24),
 
+                              // 153-12-7-13-11-8-3단계:
+                              // 구매 옵션별 주문 품목 표시
                               if (order['items'] is List &&
                                   (order['items'] as List).isNotEmpty) ...[
                                 Text(
@@ -1536,73 +1772,33 @@ class OrderListScreenState extends State<OrderListScreen> {
                                   style: const TextStyle(
                                     fontSize: 18,
                                     fontWeight: FontWeight.bold,
+                                    color: Color(0xFF244C3A),
                                   ),
                                 ),
-                                // const Text(
-                                //   '주문 상품별 수량',
-                                //   style: TextStyle(
-                                //     fontSize: 18,
-                                //     fontWeight: FontWeight.bold,
-                                //   ),
-                                // ),
+
                                 const SizedBox(height: 8),
 
-                                ...(order['items'] as List).map((item) {
-                                  final productName =
-                                      item['productName'] ?? '상품명 없음';
-                                  final quantity = item['quantity'] ?? 0;
-                                  final price = item['price'] ?? 0;
-
-                                  return Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 4,
+                                ...(order['items'] as List)
+                                    .whereType<Map>()
+                                    .map(
+                                      (item) => _buildOrderedItem(
+                                        Map<String, dynamic>.from(item),
+                                      ),
                                     ),
-                                    child: Row(
-                                      children: [
-                                        Expanded(
-                                          child: Text(
-                                            '$productName (단가 ${price}원)',
-                                            style: const TextStyle(
-                                              fontSize: 15,
-                                            ),
-                                          ),
-                                        ),
-                                        Text(
-                                          '${quantity}개',
-                                          style: const TextStyle(
-                                            fontSize: 16,
-                                            fontWeight: FontWeight.bold,
-                                            color: Color(0xFF244C3A),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                }),
                               ] else
                                 Text(
-                                  '반찬명: ${order['productName']}',
+                                  '반찬명: ${order['productName'] ?? '상품정보 없음'}',
                                   style: const TextStyle(
                                     fontSize: 18,
                                     fontWeight: FontWeight.bold,
                                   ),
                                 ),
 
-                              // Text(
-                              //   '반찬명: ${order['productName']}',
-                              //   style: const TextStyle(
-                              //     fontSize: 18,
-                              //     fontWeight: FontWeight.bold,
-                              //   ),
-                              // ),
                               const SizedBox(height: 10),
-                              Text(
-                                '총 금액: ${order['totalPrice']}원',
-                                style: const TextStyle(
-                                  fontSize: 16,
-                                  color: Color(0xFF244C3A),
-                                  fontWeight: FontWeight.bold,
-                                ),
+
+                              // 주문 당시 저장된 상품금액 및 배송비 표시
+                              _buildOrderAmountSummary(
+                                Map<String, dynamic>.from(order),
                               ),
                               const SizedBox(height: 6),
                               Row(
@@ -1757,7 +1953,7 @@ class OrderListScreenState extends State<OrderListScreen> {
                                         CrossAxisAlignment.start,
                                     children: [
                                       const Text(
-                                        '📝 주문 요청사항',
+                                        '📝 전체 주문 요청사항',
                                         style: TextStyle(
                                           fontSize: 13,
                                           fontWeight: FontWeight.bold,
@@ -2008,10 +2204,46 @@ class DailyProductSummaryScreen extends StatefulWidget {
 }
 
 class _DailyProductSummaryScreenState extends State<DailyProductSummaryScreen> {
+  // 153-12-12-5-3단계: 생산 집계 API 서비스
+  final OrderService _orderService = OrderService();
+
+  // 기본 조회 방식: 전체 미출고 주문
+  String _scope = 'UNSHIPPED';
+
+  // 153-12-12-5-8단계:
+  // false: 반찬별 생산 집계
+  // true: 고객별 포장 정보
+  bool _showPackingOrders = false;
+
   DateTime _selectedDate = DateTime.now();
-  List<dynamic> _items = [];
+
+  // 서버에서 반환한 생산 집계 원본
+  ProductionSummary? _productionSummary;
+
+  // 조회 및 엑셀 저장 상태 분리
   bool _isLoading = false;
+  bool _isExporting = false;
+
   String? _errorMessage;
+
+  // 이전 조회 응답의 뒤늦은 반영 방지
+  int _summaryRequestId = 0;
+
+  // 마지막 정상 조회 시간
+  DateTime? _lastLoadedAt;
+
+  // 현재 조회 방식 확인
+  bool get _isUnshipped => _scope == 'UNSHIPPED';
+
+  // 조회 및 엑셀 저장 중 조작 방지
+  bool get _isBusy => _isLoading || _isExporting;
+
+  // 생산 집계 엑셀 저장 가능 여부
+  bool get _canExportProduction =>
+      !_isBusy &&
+      _errorMessage == null &&
+      _productionSummary != null &&
+      _productionSummary!.totalOrderCount > 0;
 
   String get _dateString {
     final year = _selectedDate.year.toString().padLeft(4, '0');
@@ -2026,45 +2258,79 @@ class _DailyProductSummaryScreenState extends State<DailyProductSummaryScreen> {
     _loadSummary();
   }
 
+  // 153-12-12-5-3단계:
+  // 전체 미출고 및 날짜별 생산 집계 조회
   Future<void> _loadSummary() async {
+    if (!mounted || _isExporting) return;
+
+    // 이번 조회의 고유 번호 확보
+    final requestId = ++_summaryRequestId;
+
+    // 조회 시작 시점의 조건 고정
+    final requestedScope = _scope;
+    final requestedDate = _selectedDate;
+
     setState(() {
       _isLoading = true;
       _errorMessage = null;
+
+      // 이전 조회 데이터 사용 방지
+      _productionSummary = null;
+      _lastLoadedAt = null;
     });
 
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final token = prefs.getString('jwt_token') ?? '';
+      final summary = await _orderService.fetchProductionSummary(
+        scope: requestedScope,
+        date: requestedScope == 'DAILY' ? requestedDate : null,
+      );
 
-      final uri = Uri.parse('${ApiConfig.baseUrl}/api/orders/summary')
-          .replace(queryParameters: {'date': _dateString});
-
-      final response = await http
-          .get(uri, headers: {'Authorization': 'Bearer $token'})
-          .timeout(const Duration(seconds: 15));
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(utf8.decode(response.bodyBytes));
-
-        if (!mounted) return;
-
-        setState(() {
-          _items = data;
-          _isLoading = false;
-        });
-      } else {
-        throw Exception(
-          '조회 실패 (${response.statusCode}): ${utf8.decode(response.bodyBytes)}',
-        );
+      // 화면 종료 또는 이전 요청 응답 차단
+      if (!mounted || requestId != _summaryRequestId) {
+        return;
       }
-    } catch (e) {
-      if (!mounted) return;
 
       setState(() {
-        _errorMessage = e.toString();
+        _productionSummary = summary;
+        _lastLoadedAt = DateTime.now();
+
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || requestId != _summaryRequestId) {
+        return;
+      }
+
+      setState(() {
+        _productionSummary = null;
+        _lastLoadedAt = null;
+
+        _errorMessage = e is StateError
+            ? e.message.toString()
+            : '생산 집계 정보를 불러오지 못했습니다. '
+                  '다시 시도해 주세요.';
+
         _isLoading = false;
       });
     }
+  }
+
+  // 153-12-12-5-3단계:
+  // 전체 미출고 / 날짜별 조회 방식 전환
+  Future<void> _changeScope(String scope) async {
+    if (!mounted || _isBusy) return;
+
+    if (scope != 'UNSHIPPED' && scope != 'DAILY') {
+      return;
+    }
+
+    if (_scope == scope) return;
+
+    setState(() {
+      _scope = scope;
+    });
+
+    await _loadSummary();
   }
 
   Future<List<dynamic>> _fetchOrdersForExcel() async {
@@ -2109,256 +2375,1058 @@ class _DailyProductSummaryScreenState extends State<DailyProductSummaryScreen> {
     }).toList();
   }
 
-  Future<void> _exportExcel() async {
-    try {
-      setState(() {
-        _isLoading = true;
-        _errorMessage = null;
-      });
+  // 153-12-12-6-1단계:
+  // 생산 집계 엑셀 공통 스타일
+  CellStyle _productionExcelHeaderStyle() {
+    return CellStyle(
+      bold: true,
+      fontSize: 12,
+      fontColorHex: ExcelColor.fromHexString('#FFFFFF'),
+      backgroundColorHex: ExcelColor.fromHexString('#244C3A'),
+      horizontalAlign: HorizontalAlign.Center,
+      verticalAlign: VerticalAlign.Center,
+      textWrapping: TextWrapping.WrapText,
+      leftBorder: Border(borderStyle: BorderStyle.Thin),
+      rightBorder: Border(borderStyle: BorderStyle.Thin),
+      topBorder: Border(borderStyle: BorderStyle.Thin),
+      bottomBorder: Border(borderStyle: BorderStyle.Thin),
+    );
+  }
 
-      // 선택한 날짜의 고객별 주문 가져오기
-      final allOrders = await _fetchOrdersForExcel();
-      final orders = _filterOrdersForExcel(allOrders);
+  CellStyle _productionExcelBodyStyle({
+    bool numeric = false,
+    bool highlight = false,
+    bool total = false,
+  }) {
+    return CellStyle(
+      bold: total || highlight,
+      fontSize: 11,
+      backgroundColorHex: ExcelColor.fromHexString(
+        total
+            ? '#FFF2CC'
+            : highlight
+            ? '#FFF0D5'
+            : '#FFFFFF',
+      ),
+      horizontalAlign: numeric ? HorizontalAlign.Right : HorizontalAlign.Left,
+      verticalAlign: VerticalAlign.Center,
+      textWrapping: TextWrapping.WrapText,
+      leftBorder: Border(borderStyle: BorderStyle.Thin),
+      rightBorder: Border(borderStyle: BorderStyle.Thin),
+      topBorder: Border(borderStyle: BorderStyle.Thin),
+      bottomBorder: Border(borderStyle: BorderStyle.Thin),
+    );
+  }
 
-      if (orders.isEmpty) {
-        throw Exception('선택한 날짜에 출력할 주문이 없습니다.');
-      }
+  // 엑셀 머리글 공통 스타일 적용
+  void _applyProductionExcelHeader(Sheet sheet, int rowIndex, int columnCount) {
+    final style = _productionExcelHeaderStyle();
 
-      // 엑셀 파일 생성
-      final excel = Excel.createExcel();
-
-      // 첫 번째 시트: 주방 집계
-      final kitchenSheet = excel['Sheet1'];
-
-      kitchenSheet.setColumnWidth(0, 25);
-      kitchenSheet.setColumnWidth(1, 18);
-
-      // 주방 집계표 머리글 스타일
-      // kitchenSheet.row(0).forEach((cell) {
-      //   cell.cellStyle = CellStyle(
-      //     bold: true,
-      //     fontSize: 14,
-      //     backgroundColorHex: ExcelColor.fromHexString('#F4B183'),
-      //     horizontalAlign: HorizontalAlign.Center,
-      //   );
-      // });
-
-      kitchenSheet.appendRow([
-        TextCellValue('반찬 이름'),
-        TextCellValue('총 준비 수량'),
-      ]);
-
-      final Map<String, int> totals = {};
-
-      for (final order in orders) {
-        final items = order['items'] as List<dynamic>? ?? [];
-
-        for (final item in items) {
-          final name = item['productName'].toString();
-          final quantity = (item['quantity'] as num).toInt();
-
-          totals[name] = (totals[name] ?? 0) + quantity;
-        }
-      }
-
-      // 반찬별 이름과 총 준비 수량 기록
-      for (final entry in totals.entries) {
-        kitchenSheet.appendRow([
-          TextCellValue(entry.key),
-          IntCellValue(entry.value),
-        ]);
-      }
-
-      // 전체 반찬 준비 수량 합계
-      final grandTotal = totals.values.fold<int>(
-        0,
-        (sum, quantity) => sum + quantity,
-      );
-
-      kitchenSheet.appendRow([
-        TextCellValue('전체 합계'),
-        IntCellValue(grandTotal),
-      ]);
-
-      final totalRowIndex = kitchenSheet.maxRows - 1;
-
-      for (int col = 0; col < 2; col++) {
-        kitchenSheet
-            .cell(
-              CellIndex.indexByColumnRow(
-                columnIndex: col,
-                rowIndex: totalRowIndex,
-              ),
-            )
-            .cellStyle = CellStyle(
-          bold: true,
-          backgroundColorHex: ExcelColor.fromHexString('#FFF2CC'),
-          leftBorder: Border(borderStyle: BorderStyle.Thin),
-          rightBorder: Border(borderStyle: BorderStyle.Thin),
-          topBorder: Border(borderStyle: BorderStyle.Thin),
-          bottomBorder: Border(borderStyle: BorderStyle.Thin),
-        );
-      }
-
-      final headerStyle = CellStyle(
-        bold: true,
-        fontSize: 14,
-        backgroundColorHex: ExcelColor.fromHexString('#F4B183'),
-        horizontalAlign: HorizontalAlign.Center,
-        verticalAlign: VerticalAlign.Center,
-        leftBorder: Border(borderStyle: BorderStyle.Thin),
-        rightBorder: Border(borderStyle: BorderStyle.Thin),
-        topBorder: Border(borderStyle: BorderStyle.Thin),
-        bottomBorder: Border(borderStyle: BorderStyle.Thin),
-      );
-      kitchenSheet.cell(CellIndex.indexByString('A1')).cellStyle = headerStyle;
-
-      kitchenSheet.cell(CellIndex.indexByString('B1')).cellStyle = headerStyle;
-
-      // 두 번째 시트: 고객별 포장표
-      final packingSheet = excel['고객별 포장표'];
-
-      // 고객별 포장표 열 너비
-      packingSheet.setColumnWidth(0, 12);
-      packingSheet.setColumnWidth(1, 18);
-      packingSheet.setColumnWidth(2, 22);
-      packingSheet.setColumnWidth(3, 12);
-      packingSheet.setColumnWidth(3, 12);
-
-      // // 고객별 포장표 머리글 스타일
-      // packingSheet.row(0).forEach((cell) {
-      //   cell.cellStyle = CellStyle(
-      //     bold: true,
-      //     fontSize: 13,
-      //     backgroundColorHex: ExcelColor.fromHexString('#F4B183'),
-      //     horizontalAlign: HorizontalAlign.Center,
-      //   );
-      // });
-
-      packingSheet.appendRow([
-        TextCellValue('주문번호'),
-        TextCellValue('고객 이름'),
-        TextCellValue('반찬 이름'),
-        TextCellValue('반찬 가격'),
-        TextCellValue('주문 수량'),
-      ]);
-
-      packingSheet.cell(CellIndex.indexByString('A1')).cellStyle = headerStyle;
-      packingSheet.cell(CellIndex.indexByString('B1')).cellStyle = headerStyle;
-      packingSheet.cell(CellIndex.indexByString('C1')).cellStyle = headerStyle;
-      packingSheet.cell(CellIndex.indexByString('D1')).cellStyle = headerStyle;
-      packingSheet.cell(CellIndex.indexByString('E1')).cellStyle = headerStyle;
-
-      // 고객별 포장 데이터 모으기
-      final List<Map<String, dynamic>> packingRows = [];
-
-      for (final order in orders) {
-        final orderId = order['id'];
-        final memberName = order['memberName']?.toString() ?? '';
-        final items = order['items'] as List<dynamic>? ?? [];
-
-        for (final item in items) {
-          packingRows.add({
-            'orderId': orderId,
-            'memberName': memberName,
-            'productName': item['productName'].toString(),
-            'price': (item['price'] as num).toInt(),
-            'quantity': (item['quantity'] as num).toInt(),
-          });
-        }
-      }
-
-      // 고객 이름순 → 주문번호순 정렬
-      packingRows.sort((a, b) {
-        final nameCompare = a['memberName'].toString().compareTo(
-          b['memberName'].toString(),
-        );
-
-        if (nameCompare != 0) return nameCompare;
-
-        return (a['orderId'] as num).compareTo(b['orderId'] as num);
-      });
-
-      // 정렬된 데이터 엑셀에 기록
-      for (final row in packingRows) {
-        packingSheet.appendRow([
-          TextCellValue(row['orderId'].toString()),
-          TextCellValue(row['memberName']),
-          TextCellValue(row['productName']),
-          IntCellValue(row['price']),
-          IntCellValue(row['quantity']),
-        ]);
-
-        final rowIndex = packingSheet.maxRows - 1;
-
-        for (int col = 0; col < 5; col++) {
-          packingSheet
+    for (int col = 0; col < columnCount; col++) {
+      sheet
               .cell(
                 CellIndex.indexByColumnRow(
                   columnIndex: col,
                   rowIndex: rowIndex,
                 ),
               )
-              .cellStyle = CellStyle(
-            leftBorder: Border(borderStyle: BorderStyle.Thin),
-            rightBorder: Border(borderStyle: BorderStyle.Thin),
-            topBorder: Border(borderStyle: BorderStyle.Thin),
-            bottomBorder: Border(borderStyle: BorderStyle.Thin),
+              .cellStyle =
+          style;
+    }
+  }
+
+  // 생산 집계 엑셀 제목 및 조회 기준 표시
+  void _writeProductionExcelTitle({
+    required Sheet sheet,
+    required ProductionSummary summary,
+    required String title,
+    required int columnCount,
+    required DateTime loadedAt,
+  }) {
+    sheet.appendRow([TextCellValue(title)]);
+
+    sheet.merge(
+      CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: 0),
+      CellIndex.indexByColumnRow(columnIndex: columnCount - 1, rowIndex: 0),
+    );
+
+    sheet.cell(CellIndex.indexByString('A1')).cellStyle = CellStyle(
+      bold: true,
+      fontSize: 18,
+      fontColorHex: ExcelColor.fromHexString('#244C3A'),
+      horizontalAlign: HorizontalAlign.Center,
+      verticalAlign: VerticalAlign.Center,
+    );
+
+    sheet.setRowHeight(0, 32);
+
+    final scopeLabel = summary.isUnshipped
+        ? '전체 미출고'
+        : '날짜별 집계: ${summary.date}';
+
+    sheet.appendRow([
+      TextCellValue(
+        '$scopeLabel | '
+        '주문 ${summary.totalOrderCount}건 | '
+        '전체 수량 ${summary.quantities.totalQuantity}개',
+      ),
+    ]);
+
+    sheet.merge(
+      CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: 1),
+      CellIndex.indexByColumnRow(columnIndex: columnCount - 1, rowIndex: 1),
+    );
+
+    final loadedDate =
+        '${loadedAt.year}-'
+        '${loadedAt.month.toString().padLeft(2, '0')}-'
+        '${loadedAt.day.toString().padLeft(2, '0')}';
+
+    final loadedTime =
+        '${loadedAt.hour.toString().padLeft(2, '0')}:'
+        '${loadedAt.minute.toString().padLeft(2, '0')}:'
+        '${loadedAt.second.toString().padLeft(2, '0')}';
+
+    sheet.appendRow([TextCellValue('데이터 조회 시각: $loadedDate $loadedTime')]);
+
+    sheet.merge(
+      CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: 2),
+      CellIndex.indexByColumnRow(columnIndex: columnCount - 1, rowIndex: 2),
+    );
+  }
+
+  // 153-12-12-6-2단계:
+  // 주방 생산 집계 엑셀 시트 생성
+  void _buildProductionKitchenSheet({
+    required Sheet sheet,
+    required ProductionSummary summary,
+    required DateTime loadedAt,
+  }) {
+    const columnCount = 10;
+
+    // 열 너비 설정
+    const columnWidths = <double>[
+      28, // 반찬 이름
+      13, // 판매가격
+      16, // 내용량
+      10, // 일반 수량
+      13, // 요청사항 포함 수량
+      10, // 전체 수량
+      12, // 입금확정
+      14, // 입금확인 요청
+      12, // 입금대기
+      13, // 결제정보 미확인
+    ];
+
+    for (int col = 0; col < columnCount; col++) {
+      sheet.setColumnWidth(col, columnWidths[col]);
+    }
+
+    // 제목 및 조회 기준
+    _writeProductionExcelTitle(
+      sheet: sheet,
+      summary: summary,
+      title: '젊은할미 주방 생산 집계표',
+      columnCount: columnCount,
+      loadedAt: loadedAt,
+    );
+
+    // 머리글
+    sheet.appendRow([
+      TextCellValue('반찬 이름'),
+      TextCellValue('판매가격(원)'),
+      TextCellValue('내용량'),
+      TextCellValue('일반 수량'),
+      TextCellValue('요청사항 포함'),
+      TextCellValue('전체 수량'),
+      TextCellValue('입금확정'),
+      TextCellValue('입금확인 요청'),
+      TextCellValue('입금대기'),
+      TextCellValue('결제정보 미확인'),
+    ]);
+
+    _applyProductionExcelHeader(sheet, sheet.maxRows - 1, columnCount);
+
+    sheet.setRowHeight(sheet.maxRows - 1, 30);
+
+    // 화면과 동일하게 반찬 이름순 정렬
+    final products = summary.products.toList()
+      ..sort((a, b) => a.productName.compareTo(b.productName));
+
+    for (final product in products) {
+      // 판매 옵션 가격 및 내용량순 정렬
+      final options = product.options.toList()
+        ..sort((a, b) {
+          final priceCompare = a.price.compareTo(b.price);
+
+          if (priceCompare != 0) {
+            return priceCompare;
+          }
+
+          final weightCompare = (a.netWeight ?? '').compareTo(
+            b.netWeight ?? '',
+          );
+
+          if (weightCompare != 0) {
+            return weightCompare;
+          }
+
+          return (a.productOptionId ?? 0).compareTo(b.productOptionId ?? 0);
+        });
+
+      for (final option in options) {
+        final quantities = option.quantities;
+
+        // 판매 옵션별 생산 수량 기록
+        sheet.appendRow([
+          TextCellValue(product.productName),
+          IntCellValue(option.price),
+          TextCellValue(option.netWeight ?? '정보 없음'),
+          IntCellValue(quantities.normalQuantity),
+          IntCellValue(quantities.memoQuantity),
+          IntCellValue(quantities.totalQuantity),
+          IntCellValue(quantities.paidQuantity),
+          IntCellValue(quantities.notifiedQuantity),
+          IntCellValue(quantities.waitingQuantity),
+          IntCellValue(quantities.unknownPaymentQuantity),
+        ]);
+
+        final rowIndex = sheet.maxRows - 1;
+
+        for (int col = 0; col < columnCount; col++) {
+          final numeric = col == 1 || col >= 3;
+
+          final highlight =
+              (col == 4 && quantities.memoQuantity > 0) || col == 5;
+
+          sheet
+              .cell(
+                CellIndex.indexByColumnRow(
+                  columnIndex: col,
+                  rowIndex: rowIndex,
+                ),
+              )
+              .cellStyle = _productionExcelBodyStyle(
+            numeric: numeric,
+            highlight: highlight,
           );
         }
+
+        sheet.setRowHeight(rowIndex, 25);
+      }
+    }
+
+    // 전체 합계
+    final total = summary.quantities;
+
+    sheet.appendRow([
+      TextCellValue('전체 합계'),
+      TextCellValue(''),
+      TextCellValue(''),
+      IntCellValue(total.normalQuantity),
+      IntCellValue(total.memoQuantity),
+      IntCellValue(total.totalQuantity),
+      IntCellValue(total.paidQuantity),
+      IntCellValue(total.notifiedQuantity),
+      IntCellValue(total.waitingQuantity),
+      IntCellValue(total.unknownPaymentQuantity),
+    ]);
+
+    final totalRowIndex = sheet.maxRows - 1;
+
+    for (int col = 0; col < columnCount; col++) {
+      sheet
+          .cell(
+            CellIndex.indexByColumnRow(
+              columnIndex: col,
+              rowIndex: totalRowIndex,
+            ),
+          )
+          .cellStyle = _productionExcelBodyStyle(
+        numeric: col >= 3,
+        total: true,
+      );
+    }
+
+    sheet.setRowHeight(totalRowIndex, 28);
+
+    // 주방 생산 및 출고 시 주의사항
+    final notes = <String>[
+      '전체 수량에는 입금대기 및 입금확인 요청 주문도 포함됩니다.',
+      '요청사항 포함 수량은 개별 요청사항이 작성된 주문 품목의 수량입니다.',
+      '개별 요청 내용은 요청사항 정리 시트를 확인해 주세요.',
+      '내용량 정보 없음은 과거 주문에 저장된 정보가 없는 경우입니다.',
+      '실제 출고 전 반드시 입금상태와 주문상태를 확인해 주세요.',
+    ];
+
+    for (final note in notes) {
+      sheet.appendRow([TextCellValue(note)]);
+
+      final rowIndex = sheet.maxRows - 1;
+
+      sheet.merge(
+        CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: rowIndex),
+        CellIndex.indexByColumnRow(
+          columnIndex: columnCount - 1,
+          rowIndex: rowIndex,
+        ),
+      );
+
+      sheet.setRowHeight(rowIndex, 22);
+    }
+  }
+
+  // 153-12-12-7-1단계:
+  // 고객별 포장표 엑셀 시트 생성
+  void _buildProductionPackingSheet({
+    required Sheet sheet,
+    required ProductionSummary summary,
+    required DateTime loadedAt,
+  }) {
+    const columnCount = 14;
+
+    const columnWidths = <double>[
+      12, // 주문번호
+      23, // 주문일시
+      20, // 회원명
+      20, // 받는 분
+      17, // 입금상태
+      15, // 주문상태
+      28, // 반찬 이름
+      13, // 판매가격
+      16, // 내용량
+      10, // 수량
+      38, // 개별 요청사항
+      38, // 전체 주문 요청사항
+      12, // 포장 확인
+      20, // 작업자 메모
+    ];
+
+    for (int col = 0; col < columnCount; col++) {
+      sheet.setColumnWidth(col, columnWidths[col]);
+    }
+
+    _writeProductionExcelTitle(
+      sheet: sheet,
+      summary: summary,
+      title: '젊은할미 고객별 포장표',
+      columnCount: columnCount,
+      loadedAt: loadedAt,
+    );
+
+    sheet.appendRow([
+      TextCellValue('주문번호'),
+      TextCellValue('주문일시'),
+      TextCellValue('회원명'),
+      TextCellValue('받는 분'),
+      TextCellValue('입금상태'),
+      TextCellValue('주문상태'),
+      TextCellValue('반찬 이름'),
+      TextCellValue('판매가격(원)'),
+      TextCellValue('내용량'),
+      TextCellValue('수량'),
+      TextCellValue('개별 요청사항'),
+      TextCellValue('전체 주문 요청사항'),
+      TextCellValue('포장 확인'),
+      TextCellValue('작업자 메모'),
+    ]);
+
+    _applyProductionExcelHeader(sheet, sheet.maxRows - 1, columnCount);
+
+    sheet.setRowHeight(sheet.maxRows - 1, 30);
+
+    // 화면과 동일한 서버 주문 목록 사용
+    for (final order in summary.packingOrders) {
+      int orderTotalQuantity = 0;
+
+      for (final item in order.items) {
+        orderTotalQuantity += item.quantity;
+
+        final itemMemo = item.itemMemo?.trim() ?? '';
+
+        final orderMemo = order.orderMemo?.trim() ?? '';
+
+        sheet.appendRow([
+          IntCellValue(order.orderId),
+          TextCellValue(order.orderDate?.replaceFirst('T', ' ') ?? ''),
+          TextCellValue(order.memberName ?? ''),
+          TextCellValue(order.recipientName ?? ''),
+          TextCellValue(_productionPaymentLabel(order.paymentStatus)),
+          TextCellValue(order.orderStatus ?? '주문상태 미확인'),
+          TextCellValue(item.productName),
+          IntCellValue(item.price),
+          TextCellValue(item.netWeight ?? '정보 없음'),
+          IntCellValue(item.quantity),
+          TextCellValue(itemMemo),
+          TextCellValue(orderMemo),
+          TextCellValue('□'),
+          TextCellValue(''),
+        ]);
+
+        final rowIndex = sheet.maxRows - 1;
+
+        for (int col = 0; col < columnCount; col++) {
+          final numeric = col == 0 || col == 7 || col == 9;
+
+          final highlight =
+              col == 9 ||
+              (col == 10 && itemMemo.isNotEmpty) ||
+              (col == 11 && orderMemo.isNotEmpty);
+
+          sheet
+              .cell(
+                CellIndex.indexByColumnRow(
+                  columnIndex: col,
+                  rowIndex: rowIndex,
+                ),
+              )
+              .cellStyle = _productionExcelBodyStyle(
+            numeric: numeric,
+            highlight: highlight,
+          );
+        }
+
+        // 긴 요청사항이 잘리지 않도록 행 높이 확보
+        final memoLength = itemMemo.length > orderMemo.length
+            ? itemMemo.length
+            : orderMemo.length;
+
+        final rowHeight = memoLength > 100
+            ? 120.0
+            : memoLength > 50
+            ? 80.0
+            : memoLength > 20
+            ? 50.0
+            : 30.0;
+
+        sheet.setRowHeight(rowIndex, rowHeight);
       }
 
-      // 엑셀 파일 저장
+      // 주문번호별 소계
+      sheet.appendRow([
+        TextCellValue('주문 #${order.orderId} 소계'),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+        IntCellValue(orderTotalQuantity),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+      ]);
+
+      final subtotalRow = sheet.maxRows - 1;
+
+      sheet.merge(
+        CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: subtotalRow),
+        CellIndex.indexByColumnRow(columnIndex: 8, rowIndex: subtotalRow),
+      );
+
+      for (int col = 0; col < columnCount; col++) {
+        sheet
+            .cell(
+              CellIndex.indexByColumnRow(
+                columnIndex: col,
+                rowIndex: subtotalRow,
+              ),
+            )
+            .cellStyle = _productionExcelBodyStyle(
+          numeric: col == 9,
+          total: true,
+        );
+      }
+
+      sheet.setRowHeight(subtotalRow, 25);
+    }
+
+    // 전체 포장 수량 합계
+    sheet.appendRow([
+      TextCellValue('전체 포장 수량 합계'),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      IntCellValue(summary.quantities.totalQuantity),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+    ]);
+
+    final totalRow = sheet.maxRows - 1;
+
+    sheet.merge(
+      CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: totalRow),
+      CellIndex.indexByColumnRow(columnIndex: 8, rowIndex: totalRow),
+    );
+
+    for (int col = 0; col < columnCount; col++) {
+      sheet
+          .cell(
+            CellIndex.indexByColumnRow(columnIndex: col, rowIndex: totalRow),
+          )
+          .cellStyle = _productionExcelBodyStyle(
+        numeric: col == 9,
+        total: true,
+      );
+    }
+
+    sheet.setRowHeight(totalRow, 28);
+
+    final notes = <String>[
+      '같은 고객이라도 주문번호가 다르면 별도 주문으로 구분합니다.',
+      '포장 확인란은 작업자 확인용이며 서버 주문상태를 변경하지 않습니다.',
+      '전체 주문 요청사항은 누락 방지를 위해 해당 주문의 각 품목에 반복 표시합니다.',
+      '소계와 전체 합계는 품목 수량과 중복 합산하지 마세요.',
+      '실제 출고 전 입금상태와 주문상태를 다시 확인해 주세요.',
+    ];
+
+    for (final note in notes) {
+      sheet.appendRow([TextCellValue(note)]);
+
+      final rowIndex = sheet.maxRows - 1;
+
+      sheet.merge(
+        CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: rowIndex),
+        CellIndex.indexByColumnRow(
+          columnIndex: columnCount - 1,
+          rowIndex: rowIndex,
+        ),
+      );
+
+      sheet.setRowHeight(rowIndex, 22);
+    }
+  }
+
+  // 153-12-12-7-2단계:
+  // 개별 및 전체 주문 요청사항 엑셀 시트 생성
+  void _buildProductionMemoSheet({
+    required Sheet sheet,
+    required ProductionSummary summary,
+    required DateTime loadedAt,
+  }) {
+    const columnCount = 12;
+
+    const columnWidths = <double>[
+      14, // 요청 구분
+      12, // 주문번호
+      20, // 회원명
+      20, // 받는 분
+      28, // 반찬 이름
+      13, // 판매가격
+      16, // 내용량
+      10, // 주문 수량
+      17, // 입금상태
+      15, // 주문상태
+      55, // 요청사항
+      12, // 작업 확인
+    ];
+
+    for (int col = 0; col < columnCount; col++) {
+      sheet.setColumnWidth(col, columnWidths[col]);
+    }
+
+    _writeProductionExcelTitle(
+      sheet: sheet,
+      summary: summary,
+      title: '젊은할미 요청사항 정리표',
+      columnCount: columnCount,
+      loadedAt: loadedAt,
+    );
+
+    sheet.appendRow([
+      TextCellValue('요청 구분'),
+      TextCellValue('주문번호'),
+      TextCellValue('회원명'),
+      TextCellValue('받는 분'),
+      TextCellValue('반찬 이름'),
+      TextCellValue('판매가격(원)'),
+      TextCellValue('내용량'),
+      TextCellValue('주문 수량'),
+      TextCellValue('입금상태'),
+      TextCellValue('주문상태'),
+      TextCellValue('요청사항'),
+      TextCellValue('작업 확인'),
+    ]);
+
+    _applyProductionExcelHeader(sheet, sheet.maxRows - 1, columnCount);
+
+    sheet.setRowHeight(sheet.maxRows - 1, 30);
+
+    int itemMemoCount = 0;
+    int itemMemoQuantity = 0;
+    int orderMemoCount = 0;
+
+    // 개별 요청사항부터 기록
+    for (final order in summary.packingOrders) {
+      for (final item in order.items) {
+        final memo = item.itemMemo?.trim() ?? '';
+
+        if (memo.isEmpty) {
+          continue;
+        }
+
+        itemMemoCount++;
+        itemMemoQuantity += item.quantity;
+
+        sheet.appendRow([
+          TextCellValue('개별 요청'),
+          IntCellValue(order.orderId),
+          TextCellValue(order.memberName ?? ''),
+          TextCellValue(order.recipientName ?? ''),
+          TextCellValue(item.productName),
+          IntCellValue(item.price),
+          TextCellValue(item.netWeight ?? '정보 없음'),
+          IntCellValue(item.quantity),
+          TextCellValue(_productionPaymentLabel(order.paymentStatus)),
+          TextCellValue(order.orderStatus ?? '주문상태 미확인'),
+          TextCellValue(memo),
+          TextCellValue('□'),
+        ]);
+
+        _applyProductionMemoExcelRow(
+          sheet: sheet,
+          rowIndex: sheet.maxRows - 1,
+          columnCount: columnCount,
+          memo: memo,
+        );
+      }
+    }
+
+    // 전체 주문 요청사항은 주문당 한 번만 기록
+    for (final order in summary.packingOrders) {
+      final memo = order.orderMemo?.trim() ?? '';
+
+      if (memo.isEmpty) {
+        continue;
+      }
+
+      orderMemoCount++;
+
+      sheet.appendRow([
+        TextCellValue('전체 주문 요청'),
+        IntCellValue(order.orderId),
+        TextCellValue(order.memberName ?? ''),
+        TextCellValue(order.recipientName ?? ''),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(''),
+        TextCellValue(_productionPaymentLabel(order.paymentStatus)),
+        TextCellValue(order.orderStatus ?? '주문상태 미확인'),
+        TextCellValue(memo),
+        TextCellValue('□'),
+      ]);
+
+      _applyProductionMemoExcelRow(
+        sheet: sheet,
+        rowIndex: sheet.maxRows - 1,
+        columnCount: columnCount,
+        memo: memo,
+      );
+    }
+
+    // 서버 집계와 개별 요청사항 수량 일치 확인
+    if (itemMemoQuantity != summary.quantities.memoQuantity) {
+      throw StateError(
+        '개별 요청사항 집계 수량이 일치하지 않습니다. '
+        '다시 조회한 후 저장해 주세요.',
+      );
+    }
+
+    // 요청사항이 없는 경우
+    if (itemMemoCount == 0 && orderMemoCount == 0) {
+      sheet.appendRow([TextCellValue('작성된 요청사항이 없습니다.')]);
+
+      final rowIndex = sheet.maxRows - 1;
+
+      sheet.merge(
+        CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: rowIndex),
+        CellIndex.indexByColumnRow(
+          columnIndex: columnCount - 1,
+          rowIndex: rowIndex,
+        ),
+      );
+
+      sheet.setRowHeight(rowIndex, 28);
+    }
+
+    final summaryNotes = <String>[
+      '개별 요청사항: $itemMemoCount건',
+      '개별 요청사항 포함 품목 수량: $itemMemoQuantity개',
+      '전체 주문 요청사항: $orderMemoCount건',
+      '요청사항 수량은 해당 주문 품목의 주문 수량이며 실제 포장 용기 수량이 아닙니다.',
+      '전체 주문 요청사항은 특정 반찬 수량에 포함하지 않습니다.',
+      '작업 확인란은 작업자 확인용입니다.',
+      '실제 출고 전 입금상태와 주문상태를 확인해 주세요.',
+    ];
+
+    for (final note in summaryNotes) {
+      sheet.appendRow([TextCellValue(note)]);
+
+      final rowIndex = sheet.maxRows - 1;
+
+      sheet.merge(
+        CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: rowIndex),
+        CellIndex.indexByColumnRow(
+          columnIndex: columnCount - 1,
+          rowIndex: rowIndex,
+        ),
+      );
+
+      sheet
+          .cell(CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: rowIndex))
+          .cellStyle = CellStyle(
+        bold: true,
+        fontSize: 11,
+        fontColorHex: ExcelColor.fromHexString('#244C3A'),
+        verticalAlign: VerticalAlign.Center,
+        textWrapping: TextWrapping.WrapText,
+      );
+
+      sheet.setRowHeight(rowIndex, 25);
+    }
+  }
+
+  // 요청사항 시트 행별 공통 스타일
+  void _applyProductionMemoExcelRow({
+    required Sheet sheet,
+    required int rowIndex,
+    required int columnCount,
+    required String memo,
+  }) {
+    for (int col = 0; col < columnCount; col++) {
+      final numeric = col == 1 || col == 5 || col == 7;
+
+      sheet
+          .cell(
+            CellIndex.indexByColumnRow(columnIndex: col, rowIndex: rowIndex),
+          )
+          .cellStyle = _productionExcelBodyStyle(
+        numeric: numeric,
+        highlight: col == 10,
+      );
+    }
+
+    final rowHeight = memo.length > 100
+        ? 100.0
+        : memo.length > 50
+        ? 65.0
+        : memo.length > 25
+        ? 45.0
+        : 30.0;
+
+    sheet.setRowHeight(rowIndex, rowHeight);
+  }
+
+  // 153-12-13-2단계:
+  // 153-12-13-2단계:
+  // 주문자 라벨 출력 프로그램 연동용 시트
+  void _buildProductionLabelSheet({
+    required Sheet sheet,
+    required ProductionSummary summary,
+  }) {
+    const columnCount = 4;
+
+    const columnWidths = <double>[
+      22, // 주문자
+      30, // 반찬명
+      15, // 가격
+      10, // 수량
+    ];
+
+    for (int col = 0; col < columnCount; col++) {
+      sheet.setColumnWidth(col, columnWidths[col]);
+    }
+
+    // 라벨 프로그램 연동 필드
+    sheet.appendRow([
+      TextCellValue('주문자'),
+      TextCellValue('반찬명'),
+      TextCellValue('가격'),
+      TextCellValue('수량'),
+    ]);
+
+    _applyProductionExcelHeader(sheet, 0, columnCount);
+
+    sheet.setRowHeight(0, 28);
+
+    int labelCount = 0;
+
+    for (final order in summary.packingOrders) {
+      final recipientName = order.recipientName?.trim() ?? '';
+
+      if (recipientName.isEmpty) {
+        throw StateError(
+          '주문 #${order.orderId}의 받는 분 정보가 없습니다. '
+          '주문정보를 확인해 주세요.',
+        );
+      }
+
+      for (final item in order.items) {
+        if (item.quantity <= 0 || item.price <= 0) {
+          throw StateError(
+            '주문 #${order.orderId}의 '
+            '상품 가격 또는 수량이 올바르지 않습니다.',
+          );
+        }
+
+        // 주문 수량만큼 라벨 데이터 생성
+        for (int i = 0; i < item.quantity; i++) {
+          sheet.appendRow([
+            TextCellValue(recipientName),
+            TextCellValue(item.productName),
+            IntCellValue(item.price),
+            IntCellValue(1),
+          ]);
+
+          final rowIndex = sheet.maxRows - 1;
+
+          for (int col = 0; col < columnCount; col++) {
+            sheet
+                .cell(
+                  CellIndex.indexByColumnRow(
+                    columnIndex: col,
+                    rowIndex: rowIndex,
+                  ),
+                )
+                .cellStyle = _productionExcelBodyStyle(
+              numeric: col >= 2,
+            );
+          }
+
+          sheet.setRowHeight(rowIndex, 25);
+
+          labelCount++;
+        }
+      }
+    }
+
+    // 전체 생산 수량과 라벨 출력 수량 비교
+    if (labelCount != summary.quantities.totalQuantity) {
+      throw StateError(
+        '생산 집계 수량과 주문자 라벨 수량이 '
+        '일치하지 않습니다.',
+      );
+    }
+
+    // 머리글 포함 실제 행 수 검증
+    if (sheet.maxRows != labelCount + 1) {
+      throw StateError(
+        '주문자 라벨 데이터 행 수가 '
+        '일치하지 않습니다.',
+      );
+    }
+
+    debugPrint('주문자 라벨 시트 생성 완료: $labelCount장');
+  }
+
+  // 153-12-12-8-1단계:
+  // 현재 조회된 생산 집계 데이터로 엑셀 저장
+  Future<void> _exportExcel() async {
+    if (!mounted || !_canExportProduction) {
+      return;
+    }
+
+    final summary = _productionSummary;
+    final loadedAt = _lastLoadedAt;
+
+    if (summary == null || loadedAt == null) {
+      return;
+    }
+
+    setState(() {
+      _isExporting = true;
+    });
+
+    try {
+      // 현재 조회된 데이터의 일관성 검증
+      final quantities = summary.quantities;
+
+      final productQuantity = summary.products.fold<int>(
+        0,
+        (sum, product) => sum + product.quantities.totalQuantity,
+      );
+
+      final optionQuantity = summary.products.fold<int>(
+        0,
+        (sum, product) =>
+            sum +
+            product.options.fold<int>(
+              0,
+              (optionSum, option) =>
+                  optionSum + option.quantities.totalQuantity,
+            ),
+      );
+
+      final packingQuantity = summary.packingOrders.fold<int>(
+        0,
+        (sum, order) =>
+            sum +
+            order.items.fold<int>(
+              0,
+              (itemSum, item) => itemSum + item.quantity,
+            ),
+      );
+
+      final paymentQuantity =
+          quantities.paidQuantity +
+          quantities.notifiedQuantity +
+          quantities.waitingQuantity +
+          quantities.unknownPaymentQuantity;
+
+      final memoClassificationQuantity =
+          quantities.normalQuantity + quantities.memoQuantity;
+
+      if (productQuantity != quantities.totalQuantity ||
+          optionQuantity != quantities.totalQuantity ||
+          packingQuantity != quantities.totalQuantity ||
+          paymentQuantity != quantities.totalQuantity ||
+          memoClassificationQuantity != quantities.totalQuantity ||
+          summary.packingOrders.length != summary.totalOrderCount) {
+        throw StateError(
+          '생산 집계 수량이 일치하지 않습니다. '
+          '새로고침 후 다시 저장해 주세요.',
+        );
+      }
+
+      // 신규 엑셀 생성
+      final excel = Excel.createExcel();
+
+      // 기본 시트를 주방 생산 집계 시트로 변경
+      excel.rename('Sheet1', '주방 생산 집계');
+
+      final kitchenSheet = excel['주방 생산 집계'];
+
+      final packingSheet = excel['고객별 포장표'];
+
+      final memoSheet = excel['요청사항 정리'];
+
+      // 153-12-13-3단계: 라벨 연동 시트 추가
+      final labelSheet = excel['주문자 라벨'];
+
+      // 세 시트 모두 동일한 조회 데이터 사용
+      _buildProductionKitchenSheet(
+        sheet: kitchenSheet,
+        summary: summary,
+        loadedAt: loadedAt,
+      );
+
+      _buildProductionPackingSheet(
+        sheet: packingSheet,
+        summary: summary,
+        loadedAt: loadedAt,
+      );
+
+      _buildProductionMemoSheet(
+        sheet: memoSheet,
+        summary: summary,
+        loadedAt: loadedAt,
+      );
+
+      // 주문 수량별 라벨 연동 데이터 생성
+      _buildProductionLabelSheet(sheet: labelSheet, summary: summary);
+
+      // 엑셀을 열었을 때 주방 생산 집계부터 표시
+      excel.setDefaultSheet('주방 생산 집계');
+
       final bytes = excel.encode();
 
-      if (bytes == null) {
-        throw Exception('엑셀 파일 생성에 실패했습니다.');
+      if (bytes == null || bytes.isEmpty) {
+        throw StateError('생산 집계 엑셀 파일 생성에 실패했습니다.');
       }
+
+      // 조회 시각 기준 파일명 생성
+      final loadedDate =
+          '${loadedAt.year}-'
+          '${loadedAt.month.toString().padLeft(2, '0')}-'
+          '${loadedAt.day.toString().padLeft(2, '0')}';
+
+      final loadedTime =
+          '${loadedAt.hour.toString().padLeft(2, '0')}'
+          '${loadedAt.minute.toString().padLeft(2, '0')}'
+          '${loadedAt.second.toString().padLeft(2, '0')}';
+
+      final scopeName = summary.isUnshipped ? '전체미출고' : '날짜별_${summary.date}';
+
+      final fileName =
+          '할미샵_생산집계_'
+          '${scopeName}_${loadedDate}_$loadedTime';
 
       String? savedPath;
 
       if (kIsWeb) {
-        // 크롬: 기존처럼 자동 다운로드
+        // 크롬: 자동 다운로드
         savedPath = await FileSaver.instance.saveFile(
-          name: '할미샵_주문정리_$_dateString',
+          name: fileName,
           bytes: Uint8List.fromList(bytes),
           fileExtension: 'xlsx',
           mimeType: MimeType.microsoftExcel,
         );
       } else {
-        // 갤럭시: 저장 위치 선택 창 열기
+        // 갤럭시: 저장 위치 선택
         savedPath = await FileSaver.instance.saveAs(
-          name: '할미샵_주문정리_$_dateString',
+          name: fileName,
           bytes: Uint8List.fromList(bytes),
           fileExtension: 'xlsx',
           mimeType: MimeType.microsoftExcel,
         );
 
-        // 사용자가 저장을 취소한 경우
+        // 사용자 저장 취소
         if (savedPath == null) {
-          if (!mounted) return;
+          if (!mounted) {
+            return;
+          }
 
-          ScaffoldMessenger.of(context)
-              .showSnackBar(const SnackBar(content: Text('파일 저장을 취소했습니다.')));
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('생산 집계 엑셀 저장을 취소했습니다.')));
+
           return;
         }
       }
 
-      debugPrint('📁 주문 엑셀 저장 결과: $savedPath');
+      if (!mounted) {
+        return;
+      }
 
-      if (!mounted) return;
+      debugPrint('생산 집계 엑셀 저장 결과: $savedPath');
 
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('엑셀 파일 저장이 완료되었습니다.')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            kIsWeb ? '생산 집계 엑셀 다운로드를 요청했습니다.' : '생산 집계 엑셀을 저장했습니다.',
+          ),
+        ),
+      );
     } catch (e) {
-      if (!mounted) return;
+      debugPrint('생산 집계 엑셀 저장 오류: $e');
 
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('엑셀 저장 실패: $e')));
+      if (!mounted) {
+        return;
+      }
+
+      final message = e is StateError
+          ? e.message.toString()
+          : '생산 집계 엑셀 저장에 실패했습니다. '
+                '다시 시도해 주세요.';
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message), backgroundColor: Colors.red.shade700),
+      );
     } finally {
       if (mounted) {
         setState(() {
-          _isLoading = false;
+          _isExporting = false;
         });
       }
     }
@@ -2366,12 +3434,14 @@ class _DailyProductSummaryScreenState extends State<DailyProductSummaryScreen> {
 
   // 한진택배 송장 업로드용 엑셀 생성
   Future<void> _exportHanjinExcel() async {
+    if (!mounted || _isBusy || _isUnshipped || !_canExportProduction) {
+      return;
+    }
+
     try {
       setState(() {
-        _isLoading = true;
-        _errorMessage = null;
+        _isExporting = true;
       });
-
       // 선택한 날짜의 주문 가져오기
       final allOrders = await _fetchOrdersForExcel();
       final orders = _filterOrdersForExcel(allOrders);
@@ -2506,13 +3576,16 @@ class _DailyProductSummaryScreenState extends State<DailyProductSummaryScreen> {
     } finally {
       if (mounted) {
         setState(() {
-          _isLoading = false;
+          _isExporting = false;
         });
       }
     }
   }
 
+  // 153-12-12-5-3단계: 날짜별 생산 집계 조회
   Future<void> _selectDate() async {
+    if (!mounted || _isBusy) return;
+
     final picked = await showDatePicker(
       context: context,
       initialDate: _selectedDate,
@@ -2520,132 +3593,1221 @@ class _DailyProductSummaryScreenState extends State<DailyProductSummaryScreen> {
       lastDate: DateTime.now(),
     );
 
-    if (picked == null) return;
+    // 화면 종료 및 중복 처리 보호
+    if (!mounted || picked == null || _isBusy) {
+      return;
+    }
 
     setState(() {
       _selectedDate = picked;
+      _scope = 'DAILY';
     });
 
     await _loadSummary();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final totalQuantity = _items.fold<int>(
-      0,
-      (sum, item) => sum + (item['totalQuantity'] as num).toInt(),
-    );
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('오늘의 반찬 집계'),
-        backgroundColor: Colors.orangeAccent,
-      ),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: _selectDate,
-                  icon: const Icon(Icons.calendar_month),
-                  label: Text('집계 날짜: $_dateString'),
-                ),
-                const SizedBox(height: 10),
-                ElevatedButton.icon(
-                  onPressed: _isLoading ? null : _exportExcel,
-                  icon: const Icon(Icons.file_download),
-                  label: const Text('엑셀 저장하기'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.green.shade700,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
-                ),
-                const SizedBox(height: 10),
-
-                ElevatedButton.icon(
-                  onPressed: _isLoading ? null : _exportHanjinExcel,
-                  icon: const Icon(Icons.local_shipping),
-                  label: const Text('한진택배 송장 엑셀 저장'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.blue.shade700,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          if (_isLoading)
-            const Expanded(child: Center(child: CircularProgressIndicator()))
-          else if (_errorMessage != null)
+  // 153-12-12-5-4단계:
+  // 전체 미출고 및 날짜별 생산 집계 선택
+  Widget _buildProductionScopeSelector() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
             Expanded(
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: Text(_errorMessage!),
-                ),
-              ),
-            )
-          else if (_items.isEmpty)
-            const Expanded(
-              child: Center(
-                child: Text(
-                  '해당 날짜의 주문 내역이 없습니다.',
-                  style: TextStyle(fontSize: 17),
-                ),
-              ),
-            )
-          else ...[
-            Expanded(
-              child: ListView.builder(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                itemCount: _items.length,
-                itemBuilder: (context, index) {
-                  final item = _items[index];
-
-                  return Card(
-                    margin: const EdgeInsets.only(bottom: 10),
-                    child: ListTile(
-                      title: Text(
-                        item['productName'].toString(),
-                        style: const TextStyle(
-                          fontSize: 19,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      trailing: Text(
-                        '${item['totalQuantity']}개',
-                        style: const TextStyle(
-                          fontSize: 22,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF244C3A),
-                        ),
-                      ),
-                    ),
-                  );
-                },
+              child: _buildScopeButton(
+                label: '전체 미출고',
+                scope: 'UNSHIPPED',
+                icon: Icons.inventory_2_outlined,
               ),
             ),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(20),
-              color: const Color(0xFFE8F0E7),
-              child: Text(
-                '전체 ${_items.length}종류 · 총 $totalQuantity개',
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _buildScopeButton(
+                label: '날짜별 집계',
+                scope: 'DAILY',
+                icon: Icons.calendar_month,
               ),
             ),
           ],
+        ),
+
+        const SizedBox(height: 10),
+
+        if (_isUnshipped)
+          const Text(
+            '주문 날짜와 관계없이 아직 출고하지 않은 주문을 집계합니다.',
+            style: TextStyle(fontSize: 13, color: Colors.black54),
+          )
+        else
+          OutlinedButton.icon(
+            onPressed: _isBusy ? null : _selectDate,
+            icon: const Icon(Icons.calendar_month),
+            label: Text('집계 날짜: $_dateString'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: const Color(0xFF244C3A),
+              padding: const EdgeInsets.symmetric(vertical: 13),
+            ),
+          ),
+
+        if (!_isUnshipped)
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text(
+              '선택한 날짜의 주문을 집계합니다. '
+              '배송중·배송완료 주문도 포함됩니다.',
+              style: TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+          ),
+
+        const SizedBox(height: 10),
+
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                _lastLoadedAt == null
+                    ? '정상 조회 기록 없음'
+                    : '마지막 조회: '
+                          '${_formatProductionTime(_lastLoadedAt!)}',
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _isBusy ? null : _loadSummary,
+              icon: const Icon(Icons.refresh, size: 19),
+              label: const Text('새로고침'),
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFF244C3A),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildScopeButton({
+    required String label,
+    required String scope,
+    required IconData icon,
+  }) {
+    final selected = _scope == scope;
+
+    return ElevatedButton.icon(
+      onPressed: _isBusy ? null : () => _changeScope(scope),
+      icon: Icon(icon, size: 19),
+      label: Text(
+        label,
+        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+      ),
+      style: ElevatedButton.styleFrom(
+        elevation: 0,
+        backgroundColor: selected ? const Color(0xFF244C3A) : Colors.white,
+        foregroundColor: selected ? Colors.white : const Color(0xFF244C3A),
+        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: Color(0xFF244C3A)),
+        ),
+      ),
+    );
+  }
+
+  String _formatProductionTime(DateTime dateTime) {
+    final month = dateTime.month.toString().padLeft(2, '0');
+    final day = dateTime.day.toString().padLeft(2, '0');
+    final hour = dateTime.hour.toString().padLeft(2, '0');
+    final minute = dateTime.minute.toString().padLeft(2, '0');
+    final second = dateTime.second.toString().padLeft(2, '0');
+
+    return '$month/$day $hour:$minute:$second';
+  }
+
+  // 153-12-12-5-5단계:
+  // 전체 생산 수량 및 입금상태별 집계
+  Widget _buildProductionOverview(ProductionSummary summary) {
+    final quantities = summary.quantities;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFFE8F0E7),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '전체 생산 집계',
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.bold,
+              color: Color(0xFF244C3A),
+            ),
+          ),
+
+          const SizedBox(height: 12),
+
+          Row(
+            children: [
+              Expanded(
+                child: _buildOverviewMetric(
+                  '주문',
+                  '${summary.totalOrderCount}건',
+                ),
+              ),
+              Expanded(
+                child: _buildOverviewMetric(
+                  '반찬',
+                  '${summary.totalProductCount}종',
+                ),
+              ),
+              Expanded(
+                child: _buildOverviewMetric(
+                  '판매 옵션',
+                  '${summary.totalOptionCount}종',
+                ),
+              ),
+            ],
+          ),
+
+          const Divider(height: 26),
+
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '전체 주문 수량',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+              ),
+              Text(
+                '${quantities.totalQuantity}개',
+                style: const TextStyle(
+                  fontSize: 30,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF244C3A),
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 12),
+
+          _buildPaymentQuantityChips(quantities),
+
+          const Divider(height: 26),
+
+          _buildMemoQuantityRow(quantities),
+
+          const SizedBox(height: 10),
+
+          const Text(
+            '입금대기 및 입금확인 요청 수량도 포함됩니다. '
+            '실제 출고 전 입금상태를 확인해 주세요.',
+            style: TextStyle(fontSize: 12, color: Colors.black54),
+          ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildOverviewMetric(String label, String value) {
+    return Column(
+      children: [
+        Text(
+          label,
+          style: const TextStyle(fontSize: 12, color: Colors.black54),
+        ),
+        const SizedBox(height: 5),
+        Text(
+          value,
+          style: const TextStyle(
+            fontSize: 19,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF244C3A),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPaymentQuantityChips(ProductionQuantitySummary quantities) {
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        _buildQuantityChip(
+          '입금확정',
+          quantities.paidQuantity,
+          Colors.green.shade800,
+          Colors.green.shade50,
+        ),
+        _buildQuantityChip(
+          '입금확인 요청',
+          quantities.notifiedQuantity,
+          Colors.orange.shade900,
+          Colors.orange.shade50,
+        ),
+        _buildQuantityChip(
+          '입금대기',
+          quantities.waitingQuantity,
+          Colors.red.shade700,
+          Colors.red.shade50,
+        ),
+        if (quantities.unknownPaymentQuantity > 0)
+          _buildQuantityChip(
+            '결제정보 미확인',
+            quantities.unknownPaymentQuantity,
+            Colors.grey.shade800,
+            Colors.grey.shade200,
+          ),
+      ],
+    );
+  }
+
+  Widget _buildQuantityChip(
+    String label,
+    int quantity,
+    Color foreground,
+    Color background,
+  ) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        '$label $quantity개',
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.bold,
+          color: foreground,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMemoQuantityRow(ProductionQuantitySummary quantities) {
+    return Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      children: [
+        _buildQuantityChip(
+          '일반',
+          quantities.normalQuantity,
+          const Color(0xFF244C3A),
+          Colors.white,
+        ),
+        _buildQuantityChip(
+          '요청사항 포함',
+          quantities.memoQuantity,
+          Colors.orange.shade900,
+          const Color(0xFFFFF0D5),
+        ),
+      ],
+    );
+  }
+
+  // 153-12-12-5-6단계:
+  // 반찬별 생산 집계 카드
+  Widget _buildProductionProductCard(ProductionProductSummary product) {
+    // 서버 원본 목록은 변경하지 않고
+    // 화면 표시용 목록만 가격순으로 정렬
+    final options = product.options.toList()
+      ..sort((a, b) {
+        final priceCompare = a.price.compareTo(b.price);
+
+        if (priceCompare != 0) {
+          return priceCompare;
+        }
+
+        final weightCompare = (a.netWeight ?? '').compareTo(b.netWeight ?? '');
+
+        if (weightCompare != 0) {
+          return weightCompare;
+        }
+
+        return (a.productOptionId ?? 0).compareTo(b.productOptionId ?? 0);
+      });
+
+    return Card(
+      color: Colors.white,
+      elevation: 0,
+      margin: const EdgeInsets.only(bottom: 10),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: Color(0xFFE0E5DE)),
+      ),
+      child: ExpansionTile(
+        key: ValueKey(
+          '$_summaryRequestId-'
+          '${product.productId}-${product.productName}',
+        ),
+        tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        iconColor: const Color(0xFF244C3A),
+        collapsedIconColor: const Color(0xFF244C3A),
+
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                product.productName,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF244C3A),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '${product.quantities.totalQuantity}개',
+              style: const TextStyle(
+                fontSize: 23,
+                fontWeight: FontWeight.bold,
+                color: Color(0xFF244C3A),
+              ),
+            ),
+          ],
+        ),
+
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 9),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '판매 옵션 ${options.length}종',
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+              const SizedBox(height: 6),
+              _buildPaymentQuantityChips(product.quantities),
+              const SizedBox(height: 6),
+              _buildMemoQuantityRow(product.quantities),
+            ],
+          ),
+        ),
+
+        children: options.map(_buildProductionOptionCard).toList(),
+      ),
+    );
+  }
+
+  // 판매 옵션별 상세 생산 수량
+  Widget _buildProductionOptionCard(ProductionOptionSummary option) {
+    final quantities = option.quantities;
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8F4E9),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${_formatProductionPrice(option.price)}원'
+                      ' / ${option.netWeight ?? '내용량 정보 없음'}',
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF244C3A),
+                      ),
+                    ),
+
+                    if (option.legacyOption)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 5),
+                        child: Text(
+                          '과거 주문 · 판매 옵션 정보 일부 없음',
+                          style: TextStyle(fontSize: 11, color: Colors.black54),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+
+              const SizedBox(width: 8),
+
+              Text(
+                '${quantities.totalQuantity}개',
+                style: const TextStyle(
+                  fontSize: 21,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF244C3A),
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 10),
+
+          _buildPaymentQuantityChips(quantities),
+
+          const SizedBox(height: 8),
+
+          _buildMemoQuantityRow(quantities),
+
+          // 판매 옵션별 개별 요청사항 표시
+          _buildProductionItemMemos(option.itemMemos),
+        ],
+      ),
+    );
+  }
+
+  // 판매 옵션 가격 천 단위 표시
+  String _formatProductionPrice(int price) {
+    return price.toString().replaceAllMapped(
+      RegExp(r'\B(?=(\d{3})+(?!\d))'),
+      (match) => ',',
+    );
+  }
+
+  // 153-12-12-5-7-1단계:
+  // 입금상태 한글 표시
+  String _productionPaymentLabel(String? status) {
+    switch (status) {
+      case 'PAID':
+        return '입금확정';
+      case 'NOTIFIED':
+        return '입금확인 요청';
+      case 'WAITING':
+        return '입금대기';
+      default:
+        return '결제정보 미확인';
+    }
+  }
+
+  // 입금상태별 표시 색상
+  Color _productionPaymentColor(String? status) {
+    switch (status) {
+      case 'PAID':
+        return Colors.green.shade800;
+      case 'NOTIFIED':
+        return Colors.orange.shade900;
+      case 'WAITING':
+        return Colors.red.shade700;
+      default:
+        return Colors.grey.shade800;
+    }
+  }
+
+  // 판매 옵션별 개별 요청사항 목록
+  Widget _buildProductionItemMemos(List<ProductionItemMemoSummary> memos) {
+    if (memos.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF0D5),
+        borderRadius: BorderRadius.circular(8),
+        border: ui.Border.all(color: const Color(0xFFF3D49B)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.assignment_outlined,
+                size: 18,
+                color: Colors.orange.shade900,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '개별 요청사항 ${memos.length}건',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.orange.shade900,
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 8),
+
+          ...memos.map((memo) {
+            return Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(7),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      Text(
+                        '주문 #${memo.orderId}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      Text(
+                        '주문 수량 ${memo.quantity}개',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      Text(
+                        _productionPaymentLabel(memo.paymentStatus),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: _productionPaymentColor(memo.paymentStatus),
+                        ),
+                      ),
+                    ],
+                  ),
+
+                  const SizedBox(height: 5),
+
+                  Text(
+                    memo.itemMemo,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      height: 1.5,
+                      color: Colors.black87,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
+  // 153-12-12-5-7-2단계:
+  // 고객별 포장 주문 목록
+  Widget _buildProductionPackingOrders(ProductionSummary summary) {
+    if (summary.packingOrders.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.all(20),
+        child: Center(child: Text('포장할 주문이 없습니다.')),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          '고객별 포장 정보 ${summary.packingOrders.length}건',
+          style: const TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF244C3A),
+          ),
+        ),
+
+        const SizedBox(height: 6),
+
+        const Text(
+          '주문번호별로 포장 품목과 요청사항을 확인해 주세요.',
+          style: TextStyle(fontSize: 12, color: Colors.black54),
+        ),
+
+        const SizedBox(height: 12),
+
+        ...summary.packingOrders.map(_buildProductionPackingOrderCard),
+      ],
+    );
+  }
+
+  // 고객별 개별 포장 주문 카드
+  Widget _buildProductionPackingOrderCard(ProductionPackingOrder order) {
+    final totalQuantity = order.items.fold<int>(
+      0,
+      (sum, item) => sum + item.quantity,
+    );
+
+    final memberName = order.memberName?.trim() ?? '';
+
+    final recipientName = order.recipientName?.trim() ?? '';
+
+    final displayName = memberName.isNotEmpty
+        ? memberName
+        : recipientName.isNotEmpty
+        ? recipientName
+        : '고객명 정보 없음';
+
+    return Card(
+      color: Colors.white,
+      elevation: 0,
+      margin: const EdgeInsets.only(bottom: 10),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: Color(0xFFE0E5DE)),
+      ),
+      child: ExpansionTile(
+        key: ValueKey('packing-$_summaryRequestId-${order.orderId}'),
+        tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        iconColor: const Color(0xFF244C3A),
+        collapsedIconColor: const Color(0xFF244C3A),
+
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                displayName,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF244C3A),
+                ),
+              ),
+            ),
+
+            const SizedBox(width: 8),
+
+            Text(
+              '$totalQuantity개',
+              style: const TextStyle(
+                fontSize: 22,
+                fontWeight: FontWeight.bold,
+                color: Color(0xFF244C3A),
+              ),
+            ),
+          ],
+        ),
+
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 7),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '주문 #${order.orderId}',
+                style: const TextStyle(fontSize: 13),
+              ),
+
+              if (recipientName.isNotEmpty && recipientName != displayName)
+                Text(
+                  '받는 분: $recipientName',
+                  style: const TextStyle(fontSize: 13),
+                ),
+
+              if (order.orderDate != null)
+                Text(
+                  order.orderDate!.replaceFirst('T', ' '),
+                  style: const TextStyle(fontSize: 11, color: Colors.black54),
+                ),
+
+              const SizedBox(height: 6),
+
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  Text(
+                    _productionPaymentLabel(order.paymentStatus),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: _productionPaymentColor(order.paymentStatus),
+                    ),
+                  ),
+
+                  Text(
+                    order.orderStatus ?? '주문상태 미확인',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Color(0xFF244C3A),
+                    ),
+                  ),
+                ],
+              ),
+
+              if (order.orderMemo?.trim().isNotEmpty ?? false)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    '전체 주문 요청사항 있음',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.orange.shade900,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+
+        children: [
+          // 전체 주문 요청사항
+          if (order.orderMemo?.trim().isNotEmpty ?? false)
+            _buildPackingMemoBox('전체 주문 요청사항', order.orderMemo!),
+
+          // 고객이 주문한 반찬별 포장 품목
+          ...order.items.map(_buildProductionPackingItem),
+        ],
+      ),
+    );
+  }
+
+  // 153-12-12-5-7-3단계:
+  // 고객별 포장 품목 상세 정보
+  Widget _buildProductionPackingItem(ProductionPackingItem item) {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8F4E9),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.productName,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF244C3A),
+                      ),
+                    ),
+
+                    const SizedBox(height: 5),
+
+                    Text(
+                      '${_formatProductionPrice(item.price)}원'
+                      ' / ${item.netWeight ?? '내용량 정보 없음'}',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: Colors.black87,
+                      ),
+                    ),
+
+                    if (item.productOptionId == null || item.netWeight == null)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 4),
+                        child: Text(
+                          '과거 주문 · 판매 옵션 정보 일부 없음',
+                          style: TextStyle(fontSize: 11, color: Colors.black54),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+
+              const SizedBox(width: 8),
+
+              Text(
+                '${item.quantity}개',
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF244C3A),
+                ),
+              ),
+            ],
+          ),
+
+          if (item.itemMemo?.trim().isNotEmpty ?? false)
+            _buildPackingMemoBox('개별 요청사항', item.itemMemo!),
+        ],
+      ),
+    );
+  }
+
+  // 전체 주문 및 개별 요청사항 공통 표시
+  Widget _buildPackingMemoBox(String title, String memo) {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF0D5),
+        borderRadius: BorderRadius.circular(8),
+        border: ui.Border.all(color: const Color(0xFFF3D49B)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: Colors.orange.shade900,
+            ),
+          ),
+
+          const SizedBox(height: 5),
+
+          Text(
+            memo,
+            style: const TextStyle(
+              fontSize: 14,
+              height: 1.5,
+              color: Colors.black87,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // 153-12-12-5-8-1단계:
+  // 반찬별 생산 집계 / 고객별 포장 정보 전환
+  Widget _buildProductionViewSelector() {
+    return Row(
+      children: [
+        Expanded(
+          child: _buildProductionViewButton(
+            label: '반찬별 생산 집계',
+            icon: Icons.restaurant_menu,
+            showPacking: false,
+          ),
+        ),
+
+        const SizedBox(width: 8),
+
+        Expanded(
+          child: _buildProductionViewButton(
+            label: '고객별 포장 정보',
+            icon: Icons.inventory_2_outlined,
+            showPacking: true,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildProductionViewButton({
+    required String label,
+    required IconData icon,
+    required bool showPacking,
+  }) {
+    final selected = _showPackingOrders == showPacking;
+
+    return ElevatedButton.icon(
+      onPressed: _isBusy
+          ? null
+          : () {
+              setState(() {
+                _showPackingOrders = showPacking;
+              });
+            },
+      icon: Icon(icon, size: 18),
+      label: Text(
+        label,
+        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+      ),
+      style: ElevatedButton.styleFrom(
+        elevation: 0,
+        backgroundColor: selected ? const Color(0xFF244C3A) : Colors.white,
+        foregroundColor: selected ? Colors.white : const Color(0xFF244C3A),
+        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: Color(0xFF244C3A)),
+        ),
+      ),
+    );
+  }
+
+  // 153-12-12-5-8-2단계:
+  // 생산 집계 및 한진택배 엑셀 버튼
+  Widget _buildProductionExportButtons() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ElevatedButton.icon(
+          onPressed: _canExportProduction ? _exportExcel : null,
+          icon: const Icon(Icons.file_download),
+          label: const Text('생산 집계 엑셀 저장'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF244C3A),
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(vertical: 14),
+          ),
+        ),
+
+        const SizedBox(height: 5),
+
+        Text(
+          _isExporting
+              ? '엑셀 파일을 저장하고 있습니다...'
+              : _canExportProduction
+              ? '현재 조회된 생산 집계 정보를 저장합니다.'
+              : '정상 조회된 주문이 있어야 저장할 수 있습니다.',
+          style: const TextStyle(fontSize: 11, color: Colors.black54),
+        ),
+
+        const SizedBox(height: 10),
+
+        ElevatedButton.icon(
+          onPressed:
+              _isBusy ||
+                  _isUnshipped ||
+                  _productionSummary == null ||
+                  _errorMessage != null ||
+                  _productionSummary!.totalOrderCount == 0
+              ? null
+              : _exportHanjinExcel,
+          icon: const Icon(Icons.local_shipping),
+          label: const Text('한진택배 송장 엑셀 저장'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.blue.shade700,
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(vertical: 14),
+          ),
+        ),
+
+        const SizedBox(height: 5),
+
+        Text(
+          _isUnshipped
+              ? '한진택배 송장은 날짜별 집계에서 저장할 수 있습니다.'
+              : '한진택배 송장 기준 날짜: $_dateString',
+          style: const TextStyle(fontSize: 11, color: Colors.black54),
+        ),
+
+        // 엑셀 저장 진행 상태
+        if (_isExporting) ...[
+          const SizedBox(height: 14),
+
+          const LinearProgressIndicator(
+            color: Color(0xFF244C3A),
+            backgroundColor: Color(0xFFE0E5DE),
+          ),
+
+          const SizedBox(height: 8),
+
+          const Text(
+            '엑셀 저장이 끝날 때까지 기다려 주세요.',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 12, color: Color(0xFF244C3A)),
+          ),
+        ],
+      ],
+    );
+  }
+
+  // 153-12-12-5-8-3단계:
+  // 조회 상태 및 생산 집계 결과 표시
+  Widget _buildProductionResult() {
+    if (_isLoading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 50),
+        child: Center(
+          child: Column(
+            children: [
+              CircularProgressIndicator(color: Color(0xFF244C3A)),
+              SizedBox(height: 16),
+              Text('생산 집계 정보를 불러오고 있어요...'),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_errorMessage != null) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(20),
+        decoration: BoxDecoration(
+          color: Colors.red.shade50,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          children: [
+            Icon(Icons.error_outline, color: Colors.red.shade700, size: 38),
+
+            const SizedBox(height: 12),
+
+            Text(
+              _errorMessage!,
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14, color: Colors.red.shade800),
+            ),
+
+            const SizedBox(height: 12),
+
+            OutlinedButton.icon(
+              onPressed: _isBusy ? null : _loadSummary,
+              icon: const Icon(Icons.refresh),
+              label: const Text('다시 조회하기'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final summary = _productionSummary;
+
+    if (summary == null) {
+      return const Padding(
+        padding: EdgeInsets.all(30),
+        child: Center(child: Text('생산 집계 정보가 없습니다.')),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildProductionOverview(summary),
+
+        const SizedBox(height: 16),
+
+        if (summary.totalOrderCount == 0)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(30),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              children: [
+                const Icon(
+                  Icons.inventory_2_outlined,
+                  size: 42,
+                  color: Colors.black38,
+                ),
+
+                const SizedBox(height: 12),
+
+                Text(
+                  _isUnshipped ? '현재 미출고 주문이 없습니다.' : '선택한 날짜의 주문이 없습니다.',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 15, color: Colors.black54),
+                ),
+              ],
+            ),
+          )
+        else ...[
+          _buildProductionViewSelector(),
+
+          const SizedBox(height: 16),
+
+          if (_showPackingOrders)
+            _buildProductionPackingOrders(summary)
+          else
+            _buildProductionProducts(summary),
+        ],
+      ],
+    );
+  }
+
+  // 반찬별 생산 집계 목록
+  Widget _buildProductionProducts(ProductionSummary summary) {
+    // 서버 원본 데이터는 유지하고
+    // 화면 표시용 목록만 반찬 이름순으로 정렬
+    final products = summary.products.toList()
+      ..sort((a, b) => a.productName.compareTo(b.productName));
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          '반찬별 생산 수량',
+          style: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF244C3A),
+          ),
+        ),
+
+        const SizedBox(height: 6),
+
+        const Text(
+          '반찬을 누르면 판매 옵션별 수량과 '
+          '개별 요청사항을 확인할 수 있습니다.',
+          style: TextStyle(fontSize: 12, color: Colors.black54),
+        ),
+
+        const SizedBox(height: 12),
+
+        ...products.map(_buildProductionProductCard),
+      ],
+    );
+  }
+
+  // 153-12-12-5-8-4단계:
+  // 관리자 생산 집계 통합 화면
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFFF8F4E9),
+
+      appBar: AppBar(
+        title: const Text('젊은할미 생산 집계'),
+        backgroundColor: const Color(0xFF1F4D3A),
+        foregroundColor: Colors.white,
+        elevation: 0,
+      ),
+
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1000),
+            child: RefreshIndicator(
+              color: const Color(0xFF244C3A),
+              onRefresh: () async {
+                if (!_isBusy) {
+                  await _loadSummary();
+                }
+              },
+              child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+                children: [
+                  _buildProductionScopeSelector(),
+
+                  const SizedBox(height: 12),
+
+                  _buildProductionExportButtons(),
+
+                  const SizedBox(height: 16),
+
+                  _buildProductionResult(),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
