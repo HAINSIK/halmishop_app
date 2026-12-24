@@ -68,6 +68,7 @@ dev_dependencies:
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.4
+  fake_async: 1.3.3
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
@@ -88,6 +89,8 @@ flutter:
     - assets/images/register/
     - assets/images/categories/
     - assets/html/postcode.html
+        # 153-15-5-3-3단계: 관리자 웹 음성 알림 파일 등록
+    - assets/sounds/
   # To add assets to your application, add an assets section, like this:
   # assets:
   #   - images/a_dot_burr.jpeg

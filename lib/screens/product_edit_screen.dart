@@ -6,7 +6,6 @@ import '../services/banchan_service.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:flutter/foundation.dart';
 
-import '../services/api_config.dart';
 // 153-12-5-7-2단계: 판매 옵션 관리 화면 연결
 // 153-12-5-7-5-1단계: 기존 상품 판매 옵션 조회
 import '../services/product_option_service.dart';

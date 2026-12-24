@@ -51,7 +51,11 @@ class OrderListScreenState extends State<OrderListScreen> {
     _orderFuture = _fetchOrders();
   }
 
+  // 153-15-5-6-5-10-4-6-4-1단계:
+  // 독립 주문내역 화면 종료 이후 새로고침 요청 보호
   Future<void> refreshOrders() async {
+    if (!mounted) return;
+
     setState(() {
       _orderFuture = _fetchOrders();
     });
@@ -95,15 +99,26 @@ class OrderListScreenState extends State<OrderListScreen> {
     return prefs.getString('jwt_token') ?? '';
   }
 
+  // 153-15-5-6-5-10-4-6-4-2단계:
+  // 주문 취소 요청 중 독립 주문내역 화면 종료 보호
   Future<void> _deleteOrder(int orderId) async {
+    if (!mounted) return;
+
     final url = Uri.parse('$baseUrl/$orderId');
 
     try {
       final prefs = await SharedPreferences.getInstance();
       final token = prefs.getString('jwt_token') ?? '';
+
+      // 인증정보 조회 중 화면 종료 보호
+      if (!mounted) return;
+
       final response = await http
           .delete(url, headers: {'Authorization': 'Bearer $token'})
           .timeout(const Duration(seconds: 15));
+
+      // 서버 응답 대기 중 화면 종료 보호
+      if (!mounted) return;
 
       if (response.statusCode == 200) {
         setState(() {
@@ -116,21 +131,36 @@ class OrderListScreenState extends State<OrderListScreen> {
         debugPrint('❌ 삭제 실패: ${response.statusCode}');
       }
     } catch (e) {
+      // 화면 종료 이후 오류 팝업 표시 방지
+      if (!mounted) return;
+
       _showErrorDialog('서버와 연결이 안 되네유. 네트워크를 확인하셔요!\n($e)');
     }
   }
 
+  // 153-15-5-6-5-10-4-6-4-3단계:
+  // 주문 상태 변경 요청 중 독립 주문내역 화면 종료 보호
   Future<void> _updateStatus(int orderId, String newStatus) async {
+    if (!mounted) return;
+
     try {
+      final token = await _savedToken();
+
+      // 인증정보 조회 중 화면 종료 보호
+      if (!mounted) return;
+
       // 백엔드 PATCH API 호출
       final response = await http.patch(
         Uri.parse('$baseUrl/$orderId/orderstatus'),
         headers: {
           "Content-Type": "application/json",
-          'Authorization': 'Bearer ${await _savedToken()}',
+          'Authorization': 'Bearer $token',
         },
         body: jsonEncode({"order_status": newStatus}),
       );
+
+      // 서버 응답 대기 중 화면 종료 보호
+      if (!mounted) return;
 
       if (response.statusCode == 200) {
         // 성공 시 FutureBuilder 화면 새로고침
@@ -320,21 +350,34 @@ class OrderListScreenState extends State<OrderListScreen> {
     }
   }
 
+  // 153-15-5-6-5-10-4-6-4-4단계:
+  // 입금자명 변경 요청 중 독립 주문내역 화면 종료 보호
   Future<void> _updatedepositorName(int orderId, String newName) async {
+    if (!mounted) return;
+
     try {
+      final token = await _savedToken();
+
+      // 인증정보 조회 중 화면 종료 보호
+      if (!mounted) return;
+
       final response = await http.patch(
         Uri.parse('$baseUrl/$orderId/depositor_Name'),
         headers: {
           "Content-Type": "application/json",
-          'Authorization': 'Bearer ${await _savedToken()}',
+          'Authorization': 'Bearer $token',
         },
         body: jsonEncode({"depositor_name": newName}),
       );
 
+      // 서버 응답 대기 중 화면 종료 보호
+      if (!mounted) return;
+
       if (response.statusCode == 200) {
         setState(() {
-          _orderFuture = _fetchOrders(); // 성공 시 장부 새로고침
+          _orderFuture = _fetchOrders();
         });
+
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('입금자명이 똑부러지게 변경되었어유!')));
       } else {

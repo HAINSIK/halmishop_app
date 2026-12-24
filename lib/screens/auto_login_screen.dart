@@ -5,6 +5,12 @@ import 'login_screen.dart';
 import 'main_feed_screen.dart';
 import '../notification_service.dart';
 
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../services/admin_notification_polling_service.dart';
+
 import 'package:provider/provider.dart';
 
 import '../cart_provider.dart';
@@ -50,6 +56,46 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
     _loadingController.dispose();
     _circleController.dispose();
     super.dispose();
+  }
+
+  // ==========================================
+  // 153-15-4-1-4-2단계:
+  // 자동 로그인 성공 후 웹 관리자 알림 시작
+  //
+  // 기존 자동 로그인 및 FCM 기능과 독립 처리
+  // 관리자 알림 초기화 실패 시 자동 로그인 유지
+  // ==========================================
+
+  Future<void> _startAdminNotificationPolling({
+    required String memberId,
+    required String token,
+  }) async {
+    // 웹 환경에서만 관리자 Polling 사용
+    if (!kIsWeb) {
+      return;
+    }
+
+    try {
+      // 자동 로그인 시 확보한 회원번호 및 JWT 전달
+      // 실제 관리자 권한은 Session 및 서버에서 검증
+      final started = await AdminNotificationPollingService.instance.start(
+        memberId: memberId,
+        token: token,
+      );
+
+      if (started) {
+        debugPrint('✅ 자동 로그인: 관리자 알림 Polling 시작');
+      } else {
+        debugPrint('ℹ️ 자동 로그인: 관리자 알림 Polling 미실행');
+      }
+    } catch (error) {
+      // 관리자 알림 초기화 실패가
+      // 정상적인 자동 로그인을 방해하지 않도록 보호
+      debugPrint(
+        '⚠️ 자동 로그인: 관리자 알림 초기화 실패: '
+        '${error.runtimeType}',
+      );
+    }
   }
 
   // 자동 로그인 중복 실행 및 인증·복원 실패 보호
@@ -300,11 +346,21 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
         debugPrint('⚠️ 자동 로그인: FCM 세션 활성화 실패');
       }
 
+      if (!mounted) return;
+
+      // 153-15-4-1-4-2단계:
+      // 자동 로그인 성공 후 웹 관리자 알림 시작
+      // 알림 초기화를 기다리지 않고 메인 화면 이동
+      if (kIsWeb) {
+        unawaited(
+          _startAdminNotificationPolling(memberId: memberId, token: token),
+        );
+      }
+
       // 푸시 알림 클릭 여부 확인
       final bool openOrderTab = NotificationService.pendingOpenOrderTab;
 
       debugPrint('🔍 자동 로그인 후 주문내역 이동 여부: $openOrderTab');
-
       // 알림 이동 요청 초기화
       NotificationService.pendingOpenOrderTab = false;
 

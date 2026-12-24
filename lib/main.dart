@@ -7,6 +7,8 @@ import 'firebase_options.dart';
 import 'screens/auto_login_screen.dart';
 import 'cart_provider.dart';
 import 'notification_service.dart';
+import 'widgets/admin_notification_host.dart';
+import 'widgets/admin_notification_back_guard.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -24,14 +26,85 @@ Future<void> main() async {
   );
 }
 
-class MyApp extends StatelessWidget {
+// ==========================================
+// 153-15-5-6-3-5-2-5단계:
+// 웹 관리자 알림 전역 뒤로가기 보호 연결
+//
+// MaterialApp 생성 이전 Observer 등록
+// 기존 Host 알림 표시 상태 직접 확인
+// GlobalKey를 통한 기존 Host 참조
+// 앱 종료 시 Observer 자원 정리
+//
+// Android 기존 FCM 유지
+// iOS 기존 고객용 기능 유지
+// ==========================================
+
+class MyApp extends StatefulWidget {
   const MyApp({super.key});
+
+  @override
+  State<MyApp> createState() => _MyAppState();
+}
+
+class _MyAppState extends State<MyApp> {
+  // 기존 전역 관리자 알림 Host 참조
+  final GlobalKey<AdminNotificationHostState> _adminNotificationHostKey =
+      GlobalKey<AdminNotificationHostState>();
+
+  // 전역 뒤로가기 보호 Observer
+  late final AdminNotificationBackGuard _adminNotificationBackGuard;
+
+  @override
+  void initState() {
+    super.initState();
+
+    // 기존 Host의 실제 알림 표시 상태 확인
+    _adminNotificationBackGuard = AdminNotificationBackGuard(
+      isNotificationVisible: () {
+        return _adminNotificationHostKey.currentState?.isNotificationVisible ??
+            false;
+      },
+    );
+
+    // MaterialApp 생성 이전 Observer 등록
+    // 웹 이외 환경에서는 내부적으로 등록하지 않음
+    _adminNotificationBackGuard.register();
+  }
+
+  @override
+  void dispose() {
+    // 전역 뒤로가기 보호 Observer 정리
+    _adminNotificationBackGuard.dispose();
+
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: '젊은할미반찬가게',
       theme: ThemeData(primarySwatch: Colors.orange, fontFamily: 'Pretendard'),
+
+      // ==========================================
+      // 153-15-5-6-3-7단계:
+      // 관리자 실시간 알림 전역 Host 연결
+      //
+      // 기존 Navigator 및 작업 화면 유지
+      // 기존 Polling Singleton 재사용
+      // 전역 관리자 알림 팝업 표시
+      // 전역 음성 활성화 기능 연결
+      // GlobalKey 기반 뒤로가기 보호 연결
+      //
+      // Android 기존 FCM 유지
+      // iOS 기존 고객용 기능 유지
+      // ==========================================
+      builder: (context, child) {
+        return AdminNotificationHost(
+          key: _adminNotificationHostKey,
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
+
       home: const AutoLoginScreen(),
     );
   }

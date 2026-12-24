@@ -15,6 +15,9 @@ import 'models/product_option_model.dart';
 // 5-7-4-7-3-6-2-3-5-3-1단계:
 // 로그아웃 전체 진행 구간의 FCM 세션 보호
 import 'notification_service.dart';
+// 153-15-4-1-5-2단계:
+// 웹 관리자 알림 로그아웃 세션 보호
+import 'services/admin_notification_polling_service.dart';
 
 // 153-12-7-13-10-3-2단계:
 // 구매 옵션별 장바구니 품목 모델 확장
@@ -339,6 +342,11 @@ class CartProvider with ChangeNotifier {
       !_isLoggingOut &&
       !_isConfirmingCartChanges;
 
+  // 153-15-5-6-5-10-4-6-5-2-4단계:
+  // FCM 화면 이동 시 로그아웃 진행 및 복구 상태 확인
+  bool get isLogoutInProgressOrRecoveryPending =>
+      _isLoggingOut || _pendingLogoutRecoveryMemberId != null;
+
   bool _isLoggingOut = false;
 
   // 5-7-4-7-2-3-2-3단계:
@@ -573,6 +581,60 @@ class CartProvider with ChangeNotifier {
     return true;
   }
 
+  // ==========================================
+  // 153-15-4-1-5-4-1단계:
+  // 로그아웃 실패 후 웹 관리자 알림 복구
+  //
+  // 기존 기준점 및 알림 대기열 유지
+  // 동일 관리자 인증 세션만 복구 허용
+  // ==========================================
+
+  Future<void> _restoreAdminPollingAfterFailedLogout({
+    required String? expectedMemberId,
+    required String? expectedToken,
+    required int sessionVersion,
+  }) async {
+    // 기존 장바구니 세션 및 복구 대기 상태 확인
+    if (_cartSessionVersion != sessionVersion ||
+        _pendingLogoutRecoveryMemberId != null ||
+        NotificationService.isFcmLogoutRecoveryPending) {
+      return;
+    }
+
+    final pollingService = AdminNotificationPollingService.instance;
+
+    // 기존 Polling 일시 중단 상태 확인
+    if (pollingService.status != AdminNotificationPollingStatus.paused) {
+      return;
+    }
+
+    try {
+      // 기존 관리자 세션 검증 및 Polling 복구
+      final resumed = await pollingService.resume(
+        memberId: expectedMemberId,
+        token: expectedToken,
+      );
+
+      // 복구 도중 장바구니 세션 변경 확인
+      if (_cartSessionVersion != sessionVersion) {
+        return;
+      }
+
+      if (resumed) {
+        debugPrint('✅ 로그아웃 실패 후 관리자 알림 Polling 복구 완료');
+      } else {
+        debugPrint('ℹ️ 관리자 알림 Polling 복구 미실행');
+      }
+    } catch (error) {
+      // Polling 복구 실패가 기존 로그아웃 처리를
+      // 방해하지 않도록 독립적으로 예외 처리
+      debugPrint(
+        '⚠️ 관리자 알림 Polling 복구 오류: '
+        '${error.runtimeType}',
+      );
+    }
+  }
+
   // 5-7-4-5단계:
   // 회원별 장바구니 저장 및 로그아웃 인증정보 보호
   Future<bool> logoutWithCartSaved({
@@ -602,6 +664,12 @@ class CartProvider with ChangeNotifier {
     _isLoggingOut = true;
 
     try {
+      // 153-15-4-1-5-2단계:
+      // 로그아웃 시작 즉시 관리자 알림 조회 일시 중단
+      // 진행 중인 이전 응답 무효화
+      // 기존 기준점 및 알림 대기열은 실패 복구를 위해 유지
+      AdminNotificationPollingService.instance.pause();
+
       notifyListeners();
 
       // 인증정보 일부 삭제 실패 후 복구 재시도
@@ -793,10 +861,31 @@ class CartProvider with ChangeNotifier {
         // 로그아웃 및 FCM 복구 종료 후 임시 세션 정보 제거
         NotificationService.clearPreviousFcmLogoutSession();
 
-        // FCM 복구 성공·실패·예외와 관계없이
-        // 장바구니 로그아웃 잠금 해제
-        _isLoggingOut = false;
-        notifyListeners();
+        try {
+          // 153-15-4-1-5-4-4단계:
+          // 인증정보 삭제 시작 전 로그아웃 실패 시
+          // 기존 관리자 알림 Polling 복구
+          if (!hasAuthLogoutStarted &&
+              _cartSessionVersion == sessionVersion &&
+              _pendingLogoutRecoveryMemberId == null &&
+              !NotificationService.isFcmLogoutRecoveryPending) {
+            await _restoreAdminPollingAfterFailedLogout(
+              expectedMemberId: fcmRecoveryMemberId,
+              expectedToken: fcmRecoveryToken,
+              sessionVersion: sessionVersion,
+            );
+          }
+        } catch (error) {
+          debugPrint(
+            '⚠️ 로그아웃 실패 후 Polling 복구 처리 오류: '
+            '${error.runtimeType}',
+          );
+        } finally {
+          // FCM 및 Polling 복구 성공·실패·예외와 관계없이
+          // 장바구니 로그아웃 잠금 해제
+          _isLoggingOut = false;
+          notifyListeners();
+        }
       }
     }
   }
@@ -1768,6 +1857,12 @@ class CartProvider with ChangeNotifier {
   // 로그인 계정 변경 시 장바구니 갱신 상태 초기화
   void clearCartForAccountChange() {
     _cartSessionVersion++;
+
+    // 153-15-4-1-5-3단계:
+    // 로그아웃 성공 및 계정 변경 시
+    // 이전 관리자 알림 세션 완전 종료
+    // 기준점, 대기열, Timer 및 이전 응답 정리
+    AdminNotificationPollingService.instance.stop();
 
     // 이전 회원의 로그아웃 복구 대기 정보 초기화
     _clearPendingLogoutRecovery();

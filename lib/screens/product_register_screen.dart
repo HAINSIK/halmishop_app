@@ -171,7 +171,7 @@ class _ProductRegisterScreenState extends State<ProductRegisterScreen> {
 
             // 148-3-7단계: 상품 카테고리 선택
             DropdownButtonFormField<String>(
-              value: _selectedCategory,
+              initialValue: _selectedCategory,
               decoration: InputDecoration(
                 labelText: '상품 카테고리',
                 prefixIcon: const Icon(Icons.category_outlined),
@@ -354,13 +354,13 @@ class _ProductRegisterScreenState extends State<ProductRegisterScreen> {
                     _selectedMainImage = image;
                   });
 
-                  ScaffoldMessenger.of(context).showSnackBar(
+                  ScaffoldMessenger.of(this.context).showSnackBar(
                     const SnackBar(content: Text('대표사진이 선택되었습니다.')),
                   );
                 } catch (e) {
                   if (!mounted) return;
 
-                  ScaffoldMessenger.of(context).showSnackBar(
+                  ScaffoldMessenger.of(this.context).showSnackBar(
                     const SnackBar(content: Text('사진을 선택하는 중 오류가 발생했습니다.')),
                   );
                   debugPrint('대표사진 선택 오류: $e');
@@ -542,7 +542,7 @@ class _ProductRegisterScreenState extends State<ProductRegisterScreen> {
                         final name = _nameController.text.trim();
 
                         if (name.isEmpty) {
-                          ScaffoldMessenger.of(context).showSnackBar(
+                          ScaffoldMessenger.of(this.context).showSnackBar(
                             const SnackBar(content: Text('상품명을 입력해 주세요.')),
                           );
                           return;
@@ -554,7 +554,7 @@ class _ProductRegisterScreenState extends State<ProductRegisterScreen> {
                         );
 
                         if (price == null || price <= 0) {
-                          ScaffoldMessenger.of(context).showSnackBar(
+                          ScaffoldMessenger.of(this.context).showSnackBar(
                             const SnackBar(
                               content: Text('판매가격을 올바르게 입력해 주세요.'),
                             ),
@@ -564,7 +564,7 @@ class _ProductRegisterScreenState extends State<ProductRegisterScreen> {
 
                         // 148-3-13단계: 카테고리 필수 선택 검사
                         if (_selectedCategory == null) {
-                          ScaffoldMessenger.of(context).showSnackBar(
+                          ScaffoldMessenger.of(this.context).showSnackBar(
                             const SnackBar(content: Text('상품 카테고리를 선택해 주세요.')),
                           );
                           return;
@@ -608,7 +608,7 @@ class _ProductRegisterScreenState extends State<ProductRegisterScreen> {
                         // 대표사진과 상세사진 업로드가 끝날 때까지
                         // _isRegistering 상태를 true로 유지
 
-                        ScaffoldMessenger.of(context).showSnackBar(
+                        ScaffoldMessenger.of(this.context).showSnackBar(
                           SnackBar(
                             content: Text(
                               productId != null
@@ -629,68 +629,66 @@ class _ProductRegisterScreenState extends State<ProductRegisterScreen> {
                           return;
                         }
 
-                        if (productId != null) {
-                          // 152-5-5-2단계: 상품 ID 생성 후 대표사진 업로드
-                          if (_selectedMainImage != null) {
-                            final uploadedUrl = await banchanService
-                                .uploadProductImage(
-                                  _selectedMainImage!,
-                                  productId: productId,
-                                );
-
-                            if (!mounted) return;
-
-                            // 152-5-8단계: 대표사진 업로드 실패 시 중복 등록 방지
-                            if (uploadedUrl == null || uploadedUrl.isEmpty) {
-                              if (!mounted) return;
-
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text(
-                                    '상품 기본정보는 등록되었습니다. '
-                                    '대표사진 업로드에 실패했으므로 '
-                                    '상품 관리에서 사진을 다시 등록해 주세요.',
-                                  ),
-                                  duration: Duration(seconds: 4),
-                                ),
+                        // 152-5-5-2단계: 상품 ID 생성 후 대표사진 업로드
+                        if (_selectedMainImage != null) {
+                          final uploadedUrl = await banchanService
+                              .uploadProductImage(
+                                _selectedMainImage!,
+                                productId: productId,
                               );
-
-                              // 이미 상품 ID가 생성되었으므로 등록 화면 종료
-                              // 중복 상품 등록 방지
-                              Navigator.pop(context, true);
-                              return;
-                            }
-                          }
-
-                          // 148-5-9-3-6단계: 상세사진 순서대로 업로드
-                          int uploadedCount = 0;
-
-                          for (final image in _selectedDetailImages) {
-                            final success = await banchanService
-                                .uploadProductDetailImage(
-                                  productId: productId,
-                                  imageFile: image,
-                                );
-
-                            if (success) {
-                              uploadedCount++;
-                            }
-                          }
 
                           if (!mounted) return;
 
-                          if (_selectedDetailImages.isNotEmpty) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
+                          // 152-5-8단계: 대표사진 업로드 실패 시 중복 등록 방지
+                          if (uploadedUrl == null || uploadedUrl.isEmpty) {
+                            if (!mounted) return;
+
+                            ScaffoldMessenger.of(this.context).showSnackBar(
+                              const SnackBar(
                                 content: Text(
-                                  '상세사진 $uploadedCount/${_selectedDetailImages.length}장 업로드 완료',
+                                  '상품 기본정보는 등록되었습니다. '
+                                  '대표사진 업로드에 실패했으므로 '
+                                  '상품 관리에서 사진을 다시 등록해 주세요.',
                                 ),
+                                duration: Duration(seconds: 4),
                               ),
                             );
-                          }
 
-                          Navigator.pop(context, true);
+                            // 이미 상품 ID가 생성되었으므로 등록 화면 종료
+                            // 중복 상품 등록 방지
+                            Navigator.pop(this.context, true);
+                            return;
+                          }
                         }
+
+                        // 148-5-9-3-6단계: 상세사진 순서대로 업로드
+                        int uploadedCount = 0;
+
+                        for (final image in _selectedDetailImages) {
+                          final success = await banchanService
+                              .uploadProductDetailImage(
+                                productId: productId,
+                                imageFile: image,
+                              );
+
+                          if (success) {
+                            uploadedCount++;
+                          }
+                        }
+
+                        if (!mounted) return;
+
+                        if (_selectedDetailImages.isNotEmpty) {
+                          ScaffoldMessenger.of(this.context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                '상세사진 $uploadedCount/${_selectedDetailImages.length}장 업로드 완료',
+                              ),
+                            ),
+                          );
+                        }
+
+                        Navigator.pop(this.context, true);
                       },
                 // 148-3-15-3단계: 상품등록 중 로딩 표시
                 icon: _isRegistering

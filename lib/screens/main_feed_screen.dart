@@ -1,5 +1,9 @@
 // lib/screens/main_feed_screen.dart 전체 교체
 import 'package:flutter/material.dart';
+// 153-15-5-6-5-10-4-6-5-2-1단계:
+// Android 관리자 FCM 전용 플랫폼 확인
+import 'package:flutter/foundation.dart'
+    show kIsWeb, defaultTargetPlatform, TargetPlatform;
 
 // 149-6-5단계: 네트워크 이미지 디스크 캐싱
 import 'package:cached_network_image/cached_network_image.dart';
@@ -12,6 +16,9 @@ import 'dart:async';
 import 'package:http/http.dart' as http;
 
 import '../services/api_config.dart';
+// 153-15-5-6-5-10-4-6-5-2-1단계:
+// FCM 주문내역 이동 시 기존 인증 서비스 재사용
+import '../services/auth_service.dart';
 
 import 'package:halmishop_app/utils/image_url_helper.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
@@ -19,7 +26,6 @@ import 'package:halmishop_app/screens/banchan_detail_screen.dart';
 
 import '../models/banchan_model.dart';
 import '../services/banchan_service.dart';
-import '../services/auth_service.dart';
 import '../cart_provider.dart';
 import 'order_list_screen.dart';
 import 'cart_screen.dart';
@@ -68,6 +74,105 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
       _isAdmin = isAdmin;
       _memberName = memberName;
     });
+  }
+
+  // 153-15-5-6-5-10-4-6-5-2-3단계:
+  // Android FCM 전용 주문내역 화면 지원 여부
+  bool get _supportsNotificationOrderScreen {
+    return !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  }
+
+  // 153-15-5-6-5-10-4-6-5-2-5단계:
+  // Android 관리자 FCM 주문내역 이동 전 인증 및 세션 검증
+  Future<bool> _validateNotificationAdminSession() async {
+    // 화면 종료 및 지원 플랫폼 확인
+    if (!mounted || !_supportsNotificationOrderScreen) {
+      return false;
+    }
+
+    final cartProvider = context.read<CartProvider>();
+
+    // 로그아웃 진행 및 복구 대기 중 화면 이동 차단
+    if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+      return false;
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      if (!mounted || cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return false;
+      }
+
+      // 일반 고객은 관리자 전용 화면 이동 대상에서 제외
+      if (prefs.getString('member_role') != 'ADMIN') {
+        return false;
+      }
+
+      // 현재 로그인 회원번호 확보
+      final memberId = await AuthService.captureOrderMemberId();
+
+      if (!mounted ||
+          memberId == null ||
+          cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return false;
+      }
+
+      // 현재 회원과 일치하는 JWT 확보
+      final token = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted ||
+          token == null ||
+          cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return false;
+      }
+
+      // 서버 인증 및 최신 회원 권한 확인
+      final status = await AuthService().checkSavedTokenStatus(
+        expectedMemberId: memberId,
+        expectedToken: token,
+      );
+
+      if (!mounted || cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return false;
+      }
+
+      // 서버 인증 실패 및 통신 장애 보호
+      if (status != 200) {
+        debugPrint('⚠️ FCM 관리자 화면 이동 인증 실패: $status');
+        return false;
+      }
+
+      // 서버 인증 중 로그인 계정 및 JWT 변경 여부 확인
+      final currentToken = await AuthService.captureOrderToken(
+        expectedMemberId: memberId,
+      );
+
+      if (!mounted || cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return false;
+      }
+
+      if (currentToken != token) {
+        return false;
+      }
+
+      // 최종 로그인 세션 및 최신 관리자 권한 확인
+      if (prefs.getString('member_id') != memberId ||
+          prefs.getString('jwt_token') != token ||
+          prefs.getString('member_role') != 'ADMIN') {
+        return false;
+      }
+
+      debugPrint('✅ FCM 관리자 화면 이동 인증 확인 완료');
+
+      return true;
+    } catch (error) {
+      debugPrint('⚠️ FCM 관리자 세션 확인 실패: ${error.runtimeType}');
+
+      return false;
+    }
   }
 
   // 153-11-9-11-6-7-2단계: 이미지 미등록 및 로딩 실패 공통 화면
@@ -253,6 +358,19 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
 
   final GlobalKey<OrderListScreenState> _orderListKey =
       GlobalKey<OrderListScreenState>();
+
+  // 153-15-5-6-5-10-4-6-5-1단계:
+  // Android 관리자 FCM 전용 독립 주문내역 화면 관리
+
+  // 기존 주문내역 탭과 독립된 GlobalKey
+  final GlobalKey<OrderListScreenState> _notificationOrderListKey =
+      GlobalKey<OrderListScreenState>();
+
+  // FCM 전용 주문내역 화면 중복 생성 방지
+  bool _isNotificationOrderScreenOpen = false;
+
+  // FCM 알림 클릭 처리 중복 실행 방지
+  bool _isNotificationNavigationInProgress = false;
 
   // 지금 방송중인 상품만 보기 필터 스위치 상태
   bool _showOnlyLive = false;

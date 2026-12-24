@@ -1,5 +1,11 @@
 import 'package:flutter/material.dart';
 
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../services/admin_notification_polling_service.dart';
+
 import '../notification_service.dart';
 import '../models/user_model.dart';
 import '../services/auth_service.dart';
@@ -33,6 +39,46 @@ class _LoginScreenState extends State<LoginScreen> {
     _phoneController.dispose();
     _passwordController.dispose();
     super.dispose();
+  }
+
+  // ==========================================
+  // 153-15-4-1-4-1단계:
+  // 일반 로그인 성공 후 웹 관리자 알림 시작
+  //
+  // 기존 로그인 및 FCM 기능과 독립적으로 처리
+  // 관리자 알림 초기화 실패 시 로그인 유지
+  // ==========================================
+
+  Future<void> _startAdminNotificationPolling({
+    required String memberId,
+    required String token,
+  }) async {
+    // 웹 환경에서만 관리자 Polling 사용
+    if (!kIsWeb) {
+      return;
+    }
+
+    try {
+      // 로그인 시 확보한 회원번호 및 JWT 전달
+      // 실제 관리자 권한은 Session 및 서버에서 검증
+      final started = await AdminNotificationPollingService.instance.start(
+        memberId: memberId,
+        token: token,
+      );
+
+      if (started) {
+        debugPrint('✅ 일반 로그인: 관리자 알림 Polling 시작');
+      } else {
+        debugPrint('ℹ️ 일반 로그인: 관리자 알림 Polling 미실행');
+      }
+    } catch (error) {
+      // 관리자 알림 초기화 실패가
+      // 정상적인 로그인까지 방해하지 않도록 보호
+      debugPrint(
+        '⚠️ 일반 로그인: 관리자 알림 초기화 실패: '
+        '${error.runtimeType}',
+      );
+    }
   }
 
   // 153-12-7-13-9-6-5-8-3-4-5-2-6-4-4-5-3-4-7-7-2-3-6-2-5-2-2-1단계:
@@ -256,6 +302,15 @@ class _LoginScreenState extends State<LoginScreen> {
       }
 
       if (!mounted) return;
+
+      // 153-15-4-1-4-1단계:
+      // 일반 로그인 성공 후 웹 관리자 알림 시작
+      // 알림 초기화를 기다리지 않고 메인 화면 이동
+      if (kIsWeb) {
+        unawaited(
+          _startAdminNotificationPolling(memberId: memberId, token: token),
+        );
+      }
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('젊은할미반찬가게에 오신 것을 환영합니다! ❤️')),
