@@ -19,6 +19,9 @@ import '../services/api_config.dart';
 // 153-15-5-6-5-10-4-6-5-2-1단계:
 // FCM 주문내역 이동 시 기존 인증 서비스 재사용
 import '../services/auth_service.dart';
+// 153-15-5-6-5-10-4-6-5-3-4단계:
+// Android FCM 최상단 화면 위치 확인
+import '../services/notification_navigation_observer.dart';
 
 import 'package:halmishop_app/utils/image_url_helper.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
@@ -31,6 +34,9 @@ import 'order_list_screen.dart';
 import 'cart_screen.dart';
 import 'login_screen.dart';
 import 'notice_list_screen.dart';
+// 153-15-6-4-4-11-6-2단계:
+// 개인 설정 내 정보 화면 연결
+import 'member_profile_screen.dart';
 // import 'admin_notice_screen.dart';
 // import 'admin_banner_screen.dart';
 // import 'product_register_screen.dart';
@@ -172,6 +178,1014 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
       debugPrint('⚠️ FCM 관리자 세션 확인 실패: ${error.runtimeType}');
 
       return false;
+    }
+  }
+
+  // 153-15-5-6-5-10-4-6-5-3-4단계:
+  // 현재 메인 화면이 Navigator 최상단인지 확인
+  bool _isMainFeedTopRoute() {
+    if (!mounted || !_supportsNotificationOrderScreen) {
+      return false;
+    }
+
+    final observer = NotificationNavigationObserver.instance;
+
+    // 현재 메인 화면의 Route 확보
+    final mainFeedRoute = ModalRoute.of(context);
+
+    if (mainFeedRoute == null || !observer.hasTopRoute) {
+      return false;
+    }
+
+    // 기존 메인 화면과 현재 최상단 Route 비교
+    return mainFeedRoute.isCurrent && observer.isTopRoute(mainFeedRoute);
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-6-2-3단계:
+  // Android FCM 관리자 작업 화면 범위 확인
+  bool _isAdminDashboardWorkScope() {
+    if (!mounted || !_supportsNotificationOrderScreen) {
+      return false;
+    }
+
+    // 관리자센터 진입 Route 확인
+    final dashboardRoute = _adminDashboardRoute;
+
+    if (dashboardRoute == null || !dashboardRoute.isActive) {
+      return false;
+    }
+
+    final observer = NotificationNavigationObserver.instance;
+
+    // 현재 최상단 화면 확인
+    final topRoute = observer.topRoute;
+
+    if (topRoute == null ||
+        !topRoute.isActive ||
+        !topRoute.isCurrent ||
+        !observer.isTopPageRoute ||
+        observer.isTopPopupRoute) {
+      return false;
+    }
+
+    final navigator = Navigator.of(context);
+
+    // 동일한 Navigator에 속한 화면인지 확인
+    if (!identical(observer.navigator, navigator) ||
+        !identical(dashboardRoute.navigator, navigator) ||
+        !identical(topRoute.navigator, navigator)) {
+      return false;
+    }
+
+    // 기존 메인 화면이 Navigator에 유지되는지 확인
+    final mainFeedRoute = ModalRoute.of(context);
+
+    if (mainFeedRoute == null || !mainFeedRoute.isActive) {
+      return false;
+    }
+
+    // 메인 화면 자체는 관리자센터 작업 범위에서 제외
+    if (identical(topRoute, mainFeedRoute)) {
+      return false;
+    }
+
+    return true;
+  }
+
+  // 153-15-5-6-5-10-4-6-5-3-5-3단계:
+  // 현재 관리자 세션의 FCM 화면 이동 요청 보류
+  void _savePendingNotificationNavigation({
+    required String memberId,
+    required String token,
+  }) {
+    if (!mounted || !_supportsNotificationOrderScreen) {
+      return;
+    }
+
+    final cartProvider = context.read<CartProvider>();
+
+    // 로그아웃 진행 및 복구 대기 중 요청 저장 차단
+    if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+      return;
+    }
+
+    // 회원번호 및 JWT 일치 여부 확인
+    if (memberId.isEmpty ||
+        token.isEmpty ||
+        AuthService.extractMemberIdFromJwt(token) != memberId) {
+      return;
+    }
+
+    // 동일 세션의 중복 보류 요청 방지
+    if (_hasPendingNotificationNavigation &&
+        _pendingNotificationMemberId == memberId &&
+        _pendingNotificationToken == token) {
+      return;
+    }
+
+    // 보류 요청 및 발생 세션 저장
+    _hasPendingNotificationNavigation = true;
+    _pendingNotificationMemberId = memberId;
+    _pendingNotificationToken = token;
+
+    debugPrint('⏸️ FCM 주문내역 화면 이동 요청 보류');
+  }
+
+  // 153-15-5-6-5-10-4-6-5-3-5-3단계:
+  // FCM 화면 이동 보류 요청 및 세션 정보 초기화
+  void _clearPendingNotificationNavigation() {
+    _hasPendingNotificationNavigation = false;
+    _pendingNotificationMemberId = null;
+    _pendingNotificationToken = null;
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-5-5-1단계:
+  // 로그아웃 및 화면 종료 시 FCM 이동 요청 상태 초기화
+  void _resetNotificationNavigationRequests() {
+    // 153-15-5-6-5-10-4-6-5-6-5-5-4-1단계:
+    // 이전 세대의 비동기 인증 및 화면 이동 요청 무효화
+    _notificationNavigationGeneration++;
+
+    // 기존 보류 요청 및 인증정보 제거
+    _clearPendingNotificationNavigation();
+
+    // 인증 중 발생한 추가 알림 요청 초기화
+    _hasAdditionalNotificationRequest = false;
+
+    // 인증 중 발생한 화면 변경 상태 초기화
+    _hasNotificationRouteChangedDuringProcessing = false;
+
+    // 기존 주문내역 이동 요청 플래그 초기화
+    NotificationService.pendingOpenOrderTab = false;
+
+    // 153-15-5-6-5-10-4-6-5-6-8-5-7-1단계:
+    // 로그아웃 및 화면 세션 종료 시 관리자 초기 알림 요청 제거
+    NotificationService.pendingAdminOrderNavigation = false;
+  }
+
+  // 153-15-5-6-5-10-4-6-5-3-5-4단계:
+  // 보류된 FCM 화면 이동 요청의 관리자 세션 재검증
+  Future<bool> _validatePendingNotificationSession() async {
+    if (!mounted ||
+        !_supportsNotificationOrderScreen ||
+        !_hasPendingNotificationNavigation) {
+      return false;
+    }
+
+    final cartProvider = context.read<CartProvider>();
+
+    if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+      return false;
+    }
+
+    // 보류 요청 발생 당시의 로그인 세션 고정
+    final memberId = _pendingNotificationMemberId;
+    final token = _pendingNotificationToken;
+
+    if (memberId == null || token == null) {
+      return false;
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      if (!mounted || cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return false;
+      }
+
+      // 기존 보류 요청과 현재 로그인 세션 비교
+      if (prefs.getString('member_id') != memberId ||
+          prefs.getString('jwt_token') != token ||
+          prefs.getString('member_role') != 'ADMIN') {
+        return false;
+      }
+
+      // 기존 관리자 서버 인증 메서드 재사용
+      final isValid = await _validateNotificationAdminSession();
+
+      if (!mounted ||
+          !isValid ||
+          cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return false;
+      }
+
+      // 인증 검증 중 보류 요청 변경 및 초기화 보호
+      if (!_hasPendingNotificationNavigation ||
+          _pendingNotificationMemberId != memberId ||
+          _pendingNotificationToken != token) {
+        return false;
+      }
+
+      // 서버 인증 이후 최종 로그인 세션 확인
+      if (prefs.getString('member_id') != memberId ||
+          prefs.getString('jwt_token') != token ||
+          prefs.getString('member_role') != 'ADMIN') {
+        return false;
+      }
+
+      debugPrint('✅ FCM 보류 요청 관리자 세션 재검증 완료');
+
+      return true;
+    } catch (error) {
+      debugPrint('⚠️ FCM 보류 요청 세션 확인 실패: ${error.runtimeType}');
+
+      return false;
+    }
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-5-3단계:
+  // Navigator 최상단 화면 변경 감지 및 인증 중 변경 보호
+  void _onNotificationRouteChanged() {
+    if (!mounted || !_supportsNotificationOrderScreen) {
+      return;
+    }
+
+    // 인증 또는 화면 이동 처리 중 화면 변경 감지
+    if (_isNotificationNavigationInProgress) {
+      _hasNotificationRouteChangedDuringProcessing = true;
+
+      debugPrint('⏸️ FCM 처리 중 최상단 화면 변경 감지');
+
+      return;
+    }
+
+    // 보류된 FCM 요청이 없다면 추가 처리하지 않음
+    if (!_hasPendingNotificationNavigation) {
+      return;
+    }
+
+    final observer = NotificationNavigationObserver.instance;
+
+    // 일반 페이지가 최상단에 있을 때만 처리 예약
+    if (!observer.hasTopRoute ||
+        !observer.isTopPageRoute ||
+        observer.isTopPopupRoute) {
+      return;
+    }
+
+    _schedulePendingNotificationNavigation();
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-6-2-6단계:
+  // 고객용 작업 종료 및 메인 화면 탭 변경 후
+  // 보류된 관리자 FCM 화면 이동 재처리 확인
+  void _checkPendingNotificationAfterTabChange() {
+    if (!mounted ||
+        !_supportsNotificationOrderScreen ||
+        !_hasPendingNotificationNavigation) {
+      return;
+    }
+
+    // 장바구니 작업 중에는 보류 요청 유지
+    if (_currentNavigationIndex == _cartTabIndex) {
+      return;
+    }
+
+    // 메인 화면이 최상단인 경우에만 재처리
+    if (!_isMainFeedTopRoute()) {
+      return;
+    }
+
+    // 인증 진행 중 탭이 변경되었다면
+    // 기존 인증 종료 후 재처리하도록 상태 기록
+    if (_isNotificationNavigationInProgress) {
+      _hasNotificationRouteChangedDuringProcessing = true;
+
+      return;
+    }
+
+    // 안전한 프레임 종료 이후 보류 요청 재처리
+    _schedulePendingNotificationNavigation();
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-5-5-4-5단계:
+  // 프레임 종료 이후 보류된 FCM 화면 이동 처리 예약
+  // 이전 세대의 예약 콜백 실행 보호
+  void _schedulePendingNotificationNavigation() {
+    if (!mounted ||
+        !_supportsNotificationOrderScreen ||
+        !_hasPendingNotificationNavigation ||
+        _isNotificationNavigationScheduled ||
+        _isNotificationNavigationInProgress) {
+      return;
+    }
+
+    // 예약 시점의 요청 세대 번호 보관
+    final generation = _notificationNavigationGeneration;
+
+    // 중복 예약 방지
+    _isNotificationNavigationScheduled = true;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // 기존 예약 상태 해제
+      _isNotificationNavigationScheduled = false;
+
+      if (!mounted || !_supportsNotificationOrderScreen) {
+        return;
+      }
+
+      // 이전 세대에서 예약된 콜백 실행 차단
+      if (generation != _notificationNavigationGeneration) {
+        debugPrint('🛡️ FCM 이전 세대 예약 콜백 무효화');
+
+        // 현재 세대에 새로운 보류 요청이 있다면 다시 예약
+        if (_hasPendingNotificationNavigation) {
+          _schedulePendingNotificationNavigation();
+        }
+
+        return;
+      }
+
+      if (!_hasPendingNotificationNavigation ||
+          _isNotificationNavigationInProgress) {
+        return;
+      }
+
+      final cartProvider = context.read<CartProvider>();
+
+      // 로그아웃 진행 및 복구 대기 중 보류 요청 폐기
+      if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+        _clearPendingNotificationNavigation();
+        return;
+      }
+
+      final observer = NotificationNavigationObserver.instance;
+
+      // 예약 이후 다른 팝업이 열렸는지 다시 확인
+      if (!observer.hasTopRoute ||
+          !observer.isTopPageRoute ||
+          observer.isTopPopupRoute) {
+        return;
+      }
+
+      // 안전한 프레임 종료 이후 보류 요청 재처리
+      unawaited(_processPendingNotificationNavigation());
+    });
+
+    // 필요한 경우 다음 프레임 요청
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  // 153-15-5-6-5-10-4-6-5-4-2단계:
+  // Android 관리자 FCM 전용 독립 주문내역 화면 생성
+  void _openNotificationOrderScreen() {
+    if (!mounted ||
+        !_supportsNotificationOrderScreen ||
+        _isNotificationOrderScreenOpen ||
+        _notificationOrderRoute != null) {
+      return;
+    }
+
+    final cartProvider = context.read<CartProvider>();
+
+    // 로그아웃 진행 및 복구 대기 중 화면 생성 차단
+    if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+      return;
+    }
+
+    final observer = NotificationNavigationObserver.instance;
+
+    // 일반 페이지에서만 독립 주문내역 화면 생성
+    if (!observer.hasTopRoute ||
+        !observer.isTopPageRoute ||
+        observer.isTopPopupRoute) {
+      return;
+    }
+
+    final navigator = Navigator.of(context);
+
+    // 현재 화면과 Observer의 Navigator 일치 확인
+    if (!identical(observer.navigator, navigator)) {
+      return;
+    }
+
+    // 기존 메인 화면이 Navigator에 남아 있는지 확인
+    final mainFeedRoute = ModalRoute.of(context);
+
+    if (mainFeedRoute == null || !mainFeedRoute.isActive) {
+      return;
+    }
+
+    // 기존 주문내역 탭과 독립된 화면 생성
+    final route = MaterialPageRoute<void>(
+      settings: const RouteSettings(name: '/admin/notification-orders'),
+      maintainState: true,
+      builder: (_) => OrderListScreen(key: _notificationOrderListKey),
+    );
+
+    // 화면 생성 전 중복 방지 상태 설정
+    _isNotificationOrderScreenOpen = true;
+    _notificationOrderRoute = route;
+
+    try {
+      // 기존 작업 화면을 제거하지 않고 주문내역 화면 추가
+      unawaited(
+        navigator
+            .push<void>(route)
+            .then<void>(
+              (_) async {
+                // 화면 종료 애니메이션 및 Route 제거 완료 대기
+                await route.completed;
+
+                _finishNotificationOrderScreen(route);
+              },
+              onError: (Object error, StackTrace stackTrace) {
+                _finishNotificationOrderScreen(route);
+
+                debugPrint('⚠️ FCM 주문내역 화면 이동 실패: ${error.runtimeType}');
+              },
+            ),
+      );
+
+      debugPrint('📦 FCM 전용 독립 주문내역 화면 열기');
+
+      // 153-15-5-6-5-10-4-6-5-6-6-3단계:
+      // 독립 주문내역 화면 생성 직후 보류 요청 재처리 보호
+      final generation = _notificationNavigationGeneration;
+
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        // 화면 종료 및 이전 세대 요청 실행 보호
+        if (!mounted || generation != _notificationNavigationGeneration) {
+          return;
+        }
+
+        // 기존 독립 주문내역 Route 유지 여부 확인
+        if (!_isNotificationOrderScreenOpen ||
+            !identical(_notificationOrderRoute, route) ||
+            !route.isActive ||
+            !route.isCurrent) {
+          return;
+        }
+
+        // 실제 주문내역 화면 State 생성 여부 확인
+        final orderListState = _notificationOrderListKey.currentState;
+
+        if (orderListState == null || !orderListState.mounted) {
+          return;
+        }
+
+        // 보류 요청이 없다면 추가 처리하지 않음
+        if (!_hasPendingNotificationNavigation) {
+          return;
+        }
+
+        // 로그아웃 진행 및 복구 대기 중 재처리 차단
+        final cartProvider = context.read<CartProvider>();
+
+        if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+          return;
+        }
+
+        // 인증 진행 중이면 공통 종료 처리에서 재처리
+        if (_isNotificationNavigationInProgress) {
+          _hasNotificationRouteChangedDuringProcessing = true;
+
+          return;
+        }
+
+        debugPrint('▶️ FCM 독립 주문내역 화면 생성 후 보류 요청 확인');
+
+        _schedulePendingNotificationNavigation();
+      });
+    } catch (error) {
+      _finishNotificationOrderScreen(route);
+
+      debugPrint('⚠️ FCM 주문내역 화면 생성 실패: ${error.runtimeType}');
+    }
+  }
+
+  // 153-15-5-6-5-10-4-6-5-4-2단계:
+  // 독립 주문내역 화면 종료 및 Route 관리 상태 초기화
+  void _finishNotificationOrderScreen(MaterialPageRoute<void> route) {
+    // 이전 Route 종료가 새로운 Route 상태에 영향을 주지 않도록 보호
+    if (!identical(_notificationOrderRoute, route)) {
+      return;
+    }
+
+    _notificationOrderRoute = null;
+    _isNotificationOrderScreenOpen = false;
+
+    if (!mounted) {
+      return;
+    }
+
+    debugPrint('↩️ FCM 독립 주문내역 화면 종료');
+
+    // 남아 있는 보류 요청이 있다면 안전한 시점에 처리 예약
+    if (_hasPendingNotificationNavigation) {
+      _schedulePendingNotificationNavigation();
+    }
+  }
+
+  // 153-15-5-6-5-10-4-6-5-5-1단계:
+  // 기존 FCM 독립 주문내역 화면 새로고침
+  // 추가 알림 클릭 시 동일 화면 중복 생성 방지
+  bool _refreshNotificationOrderScreen() {
+    if (!mounted ||
+        !_supportsNotificationOrderScreen ||
+        !_isNotificationOrderScreenOpen) {
+      return false;
+    }
+
+    final cartProvider = context.read<CartProvider>();
+
+    // 로그아웃 진행 및 복구 대기 중 새로고침 차단
+    if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+      return false;
+    }
+
+    final route = _notificationOrderRoute;
+
+    // 독립 주문내역 화면의 Route 유효성 확인
+    if (route == null || !route.isActive) {
+      return false;
+    }
+
+    final observer = NotificationNavigationObserver.instance;
+
+    // 독립 주문내역 화면이 최상단인 경우에만 새로고침
+    if (!route.isCurrent || !observer.isTopRoute(route)) {
+      return false;
+    }
+
+    // 현재 독립 주문내역 화면 State 확보
+    final orderListState = _notificationOrderListKey.currentState;
+
+    if (orderListState == null || !orderListState.mounted) {
+      return false;
+    }
+
+    // 기존 주문내역 화면 새로고침
+    unawaited(orderListState.refreshOrders());
+
+    debugPrint('🔄 FCM 기존 독립 주문내역 화면 새로고침');
+
+    return true;
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-1단계:
+  // Android 관리자 전용 주문 알림 유형 판별
+  bool _isAdminOrderNotification(Map<String, dynamic> data) {
+    if (!_supportsNotificationOrderScreen) {
+      return false;
+    }
+
+    final type = data['type']?.toString().trim().toUpperCase();
+
+    return type == 'NEW_ORDER' || type == 'PAYMENT_REQUEST';
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-5-5-7단계:
+  // 이전 세대 인증 진행 중 현재 세대의 FCM 요청 보관
+  Future<void> _preserveNewGenerationNotificationRequest() async {
+    if (!mounted || !_supportsNotificationOrderScreen) {
+      return;
+    }
+
+    final cartProvider = context.read<CartProvider>();
+
+    if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+      return;
+    }
+
+    // 새로운 알림 요청 시점의 세대 번호 보관
+    final generation = _notificationNavigationGeneration;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      // 세션 조회 중 요청 초기화 또는 로그아웃 보호
+      if (!mounted ||
+          generation != _notificationNavigationGeneration ||
+          cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return;
+      }
+
+      final memberId = prefs.getString('member_id');
+      final token = prefs.getString('jwt_token');
+      final role = prefs.getString('member_role');
+
+      // 현재 관리자 로그인 세션 기본 검증
+      if (memberId == null ||
+          token == null ||
+          role != 'ADMIN' ||
+          AuthService.extractMemberIdFromJwt(token) != memberId) {
+        return;
+      }
+
+      // 현재 세대의 로그인 세션으로 새로운 요청 보관
+      _savePendingNotificationNavigation(memberId: memberId, token: token);
+
+      debugPrint('📥 FCM 새로운 세대의 주문내역 이동 요청 보관');
+
+      // 이전 인증 작업이 이미 종료되었다면 재처리 예약
+      if (!_isNotificationNavigationInProgress) {
+        _schedulePendingNotificationNavigation();
+      }
+    } catch (error) {
+      debugPrint('⚠️ FCM 새로운 세대 요청 보관 실패: ${error.runtimeType}');
+    }
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-2단계:
+  // Android 관리자 FCM 주문내역 화면 이동 통합 처리
+  Future<void> _handleAdminOrderNotification() async {
+    if (!mounted || !_supportsNotificationOrderScreen) return;
+
+    // 153-15-5-6-5-10-4-6-5-6-8-5-6단계:
+    // 실행 중 관리자 알림 이동 요청 소비 및 중복 이동 방지
+    NotificationService.pendingOpenOrderTab = false;
+    NotificationService.pendingAdminOrderNavigation = false;
+
+    final cartProvider = context.read<CartProvider>();
+
+    // 로그아웃 진행 및 복구 대기 중 추가 요청 차단
+    if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+      _clearPendingNotificationNavigation();
+      _hasAdditionalNotificationRequest = false;
+      return;
+    }
+
+    // 기존 인증 또는 화면 이동 처리 중 추가 알림 클릭 감지
+    if (_isNotificationNavigationInProgress) {
+      // 153-15-5-6-5-10-4-6-5-6-5-5-7단계:
+      // 이전 세대 인증과 현재 세대의 새로운 요청 구분
+      if (_activeNotificationNavigationGeneration !=
+          _notificationNavigationGeneration) {
+        unawaited(_preserveNewGenerationNotificationRequest());
+
+        return;
+      }
+
+      // 동일 세대에서 발생한 추가 요청은 기존 방식 유지
+      _hasAdditionalNotificationRequest = true;
+
+      debugPrint('⏸️ FCM 처리 중 추가 주문내역 이동 요청 감지');
+
+      return;
+    }
+    // 새로운 처리 시작 전 추가 요청 상태 초기화
+    _hasAdditionalNotificationRequest = false;
+
+    // 중복 인증 및 화면 이동 방지
+    _isNotificationNavigationInProgress = true;
+
+    // 153-15-5-6-5-10-4-6-5-6-5-5-4-2단계:
+    // 최초 FCM 인증 시작 시 요청 세대 번호 보관
+    final generation = _notificationNavigationGeneration;
+
+    // 153-15-5-6-5-10-4-6-5-6-5-5-6단계:
+    // 현재 실행 중인 최초 FCM 인증 세대 기록
+    _activeNotificationNavigationGeneration = generation;
+
+    // 153-15-5-6-5-10-4-6-5-6-5-4-2단계:
+    // 공통 종료 처리에 전달할 검증 완료 세션 보관
+    bool sessionValidated = false;
+    String? validatedMemberId;
+    String? validatedToken;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      // 세션 조회 중 로그아웃 또는 요청 초기화 여부 확인
+      if (!mounted ||
+          generation != _notificationNavigationGeneration ||
+          cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return;
+      }
+
+      // 알림 처리 시작 시점의 로그인 세션 고정
+      final memberId = prefs.getString('member_id');
+      final token = prefs.getString('jwt_token');
+
+      if (memberId == null ||
+          token == null ||
+          prefs.getString('member_role') != 'ADMIN' ||
+          AuthService.extractMemberIdFromJwt(token) != memberId) {
+        return;
+      }
+
+      // 기존 관리자 인증 검증 메서드 재사용
+      final isValid = await _validateNotificationAdminSession();
+
+      // 서버 인증 도중 로그아웃 또는 요청 초기화 여부 확인
+      if (!mounted ||
+          generation != _notificationNavigationGeneration ||
+          !isValid ||
+          cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return;
+      }
+
+      // 인증 확인 중 로그인 세션 변경 보호
+      if (prefs.getString('member_id') != memberId ||
+          prefs.getString('jwt_token') != token ||
+          prefs.getString('member_role') != 'ADMIN') {
+        return;
+      }
+
+      // 153-15-5-6-5-10-4-6-5-6-5-4-2단계:
+      // 서버 인증 및 로그인 세션 일치 검증 완료
+      sessionValidated = true;
+      validatedMemberId = memberId;
+      validatedToken = token;
+
+      final observer = NotificationNavigationObserver.instance;
+
+      // 팝업 또는 확인할 수 없는 화면에서는 이동 보류
+      if (!observer.hasTopRoute ||
+          !observer.isTopPageRoute ||
+          observer.isTopPopupRoute) {
+        _savePendingNotificationNavigation(memberId: memberId, token: token);
+        return;
+      }
+
+      // 독립 주문내역 화면이 이미 열려 있는 경우
+      if (_isNotificationOrderScreenOpen) {
+        if (_refreshNotificationOrderScreen()) {
+          _clearPendingNotificationNavigation();
+        } else {
+          // 기존 주문내역 위에 다른 화면이 열려 있거나
+          // 화면 종료 애니메이션이 진행 중인 경우
+          _savePendingNotificationNavigation(memberId: memberId, token: token);
+        }
+
+        return;
+      }
+
+      // 153-15-5-6-5-10-4-6-5-6-6-2-4단계:
+      // 메인 화면 및 고객용 장바구니 작업 보호
+      if (_isMainFeedTopRoute()) {
+        // 장바구니 작업 중에는 주문내역 이동 보류
+        if (_currentNavigationIndex == _cartTabIndex) {
+          _savePendingNotificationNavigation(memberId: memberId, token: token);
+
+          return;
+        }
+
+        // 기존 메인 화면 주문내역 탭 이동
+        _clearPendingNotificationNavigation();
+
+        _openOrderTabFromNotification();
+
+        return;
+      }
+
+      // 관리자센터 작업 범위가 아닌 경우 화면 이동 보류
+      if (!_isAdminDashboardWorkScope()) {
+        _savePendingNotificationNavigation(memberId: memberId, token: token);
+
+        debugPrint('⏸️ FCM 고객용 작업 화면 보호 - 이동 보류');
+
+        return;
+      }
+
+      // 기존 관리자 작업 화면을 유지하면서
+      // 독립 주문내역 화면 생성
+      _openNotificationOrderScreen();
+
+      if (_isNotificationOrderScreenOpen) {
+        _clearPendingNotificationNavigation();
+      } else {
+        // 독립 주문내역 화면 생성 실패 시 요청 보존
+        _savePendingNotificationNavigation(memberId: memberId, token: token);
+      }
+    } catch (error) {
+      debugPrint('⚠️ FCM 주문내역 이동 처리 실패: ${error.runtimeType}');
+    } finally {
+      // 153-15-5-6-5-10-4-6-5-6-5-5-4-4단계:
+      // 최초 FCM 인증 세대 번호를 포함한 공통 종료 처리
+      _finishNotificationNavigationProcessing(
+        generation: generation,
+        sessionValidated: sessionValidated,
+        memberId: validatedMemberId,
+        token: validatedToken,
+      );
+    }
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-3단계:
+  // 팝업 종료 이후 보류된 관리자 FCM 화면 이동 재처리
+  Future<void> _processPendingNotificationNavigation() async {
+    if (!mounted ||
+        !_supportsNotificationOrderScreen ||
+        !_hasPendingNotificationNavigation ||
+        _isNotificationNavigationInProgress) {
+      return;
+    }
+
+    final cartProvider = context.read<CartProvider>();
+
+    // 로그아웃 진행 및 복구 대기 중 보류 요청 폐기
+    if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+      _clearPendingNotificationNavigation();
+      return;
+    }
+
+    final observer = NotificationNavigationObserver.instance;
+
+    // 팝업이 유지 중이면 계속 보류
+    if (!observer.hasTopRoute ||
+        !observer.isTopPageRoute ||
+        observer.isTopPopupRoute) {
+      return;
+    }
+
+    // 중복 인증 및 화면 이동 방지
+    _isNotificationNavigationInProgress = true;
+
+    // 153-15-5-6-5-10-4-6-5-6-5-5-4-3단계:
+    // 보류 FCM 인증 시작 시 요청 세대 번호 보관
+    final generation = _notificationNavigationGeneration;
+
+    // 153-15-5-6-5-10-4-6-5-6-5-5-6단계:
+    // 현재 실행 중인 보류 FCM 인증 세대 기록
+    _activeNotificationNavigationGeneration = generation;
+
+    // 153-15-5-6-5-10-4-6-5-6-5-4-3단계:
+    // 재검증할 보류 요청의 기존 세션 보관
+    final memberId = _pendingNotificationMemberId;
+    final token = _pendingNotificationToken;
+
+    bool sessionValidated = false;
+
+    try {
+      // 기존 보류 요청 세션 검증 메서드 재사용
+      final isValid = await _validatePendingNotificationSession();
+
+      // 153-15-5-6-5-10-4-6-5-6-5-5-4-3단계:
+      // 보류 요청 인증 도중 로그아웃 또는 요청 초기화 확인
+      if (!mounted || generation != _notificationNavigationGeneration) {
+        return;
+      }
+
+      // 인증 실패 또는 로그아웃 진행 시 보류 요청 폐기
+      if (!isValid ||
+          memberId == null ||
+          token == null ||
+          cartProvider.isLogoutInProgressOrRecoveryPending) {
+        _clearPendingNotificationNavigation();
+        return;
+      }
+
+      // 153-15-5-6-5-10-4-6-5-6-5-4-3단계:
+      // 보류 요청의 기존 세션 일치 여부 최종 확인
+      if (!_hasPendingNotificationNavigation ||
+          _pendingNotificationMemberId != memberId ||
+          _pendingNotificationToken != token) {
+        return;
+      }
+
+      // 보류 요청 관리자 세션 재검증 완료
+      sessionValidated = true;
+
+      // 인증 확인 중 새로운 팝업이 열렸는지 재확인
+      if (!observer.hasTopRoute ||
+          !observer.isTopPageRoute ||
+          observer.isTopPopupRoute) {
+        return;
+      }
+
+      // 기존 독립 주문내역 화면이 열려 있는 경우
+      if (_isNotificationOrderScreenOpen) {
+        if (_refreshNotificationOrderScreen()) {
+          _clearPendingNotificationNavigation();
+        }
+
+        // 다른 화면에 가려져 있다면 계속 보류
+        return;
+      }
+
+      // 153-15-5-6-5-10-4-6-5-6-6-2-5단계:
+      // 보류 FCM 재처리 시 고객용 작업 화면 보호
+      if (_isMainFeedTopRoute()) {
+        // 장바구니 작업 중에는 기존 보류 요청 유지
+        if (_currentNavigationIndex == _cartTabIndex) {
+          debugPrint('⏸️ FCM 장바구니 작업 중 - 보류 요청 유지');
+
+          return;
+        }
+
+        // 안전한 메인 화면에서 기존 주문내역 탭 이동
+        _clearPendingNotificationNavigation();
+
+        _openOrderTabFromNotification();
+
+        return;
+      }
+
+      // 관리자센터 작업 범위가 아니면 기존 보류 요청 유지
+      if (!_isAdminDashboardWorkScope()) {
+        debugPrint('⏸️ FCM 고객용 작업 화면 - 보류 요청 유지');
+
+        return;
+      }
+
+      // 기존 관리자 작업 화면을 유지하면서 독립 주문내역 생성
+      _openNotificationOrderScreen();
+
+      // 독립 주문내역 화면 생성 성공 시에만 보류 요청 제거
+      if (_isNotificationOrderScreenOpen) {
+        _clearPendingNotificationNavigation();
+      }
+    } catch (error) {
+      // 153-15-5-6-5-10-4-6-5-6-5-5-8단계:
+      // 현재 세대의 요청에 대해서만 예외 처리 수행
+      if (mounted && generation == _notificationNavigationGeneration) {
+        _clearPendingNotificationNavigation();
+      }
+
+      debugPrint('⚠️ FCM 보류 요청 처리 실패: ${error.runtimeType}');
+    } finally {
+      // 153-15-5-6-5-10-4-6-5-6-5-5-4-4단계:
+      // 보류 FCM 인증 세대 번호를 포함한 공통 종료 처리
+      _finishNotificationNavigationProcessing(
+        generation: generation,
+        sessionValidated: sessionValidated,
+        memberId: memberId,
+        token: token,
+      );
+    }
+  }
+
+  // 153-15-5-6-5-10-4-6-5-6-5-5-4-4단계:
+  // 관리자 FCM 인증 및 화면 이동 종료 공통 처리
+  // 이전 세대의 비동기 인증 결과 보호
+  void _finishNotificationNavigationProcessing({
+    required int generation,
+    required bool sessionValidated,
+    required String? memberId,
+    required String? token,
+  }) {
+    // 153-15-5-6-5-10-4-6-5-6-5-5-8단계:
+    // 실제 실행 중인 인증 작업의 종료 여부 확인
+    if (_activeNotificationNavigationGeneration != generation) {
+      return;
+    }
+
+    // 종료된 인증 작업의 세대 번호 및 처리 잠금 해제
+    _activeNotificationNavigationGeneration = null;
+    _isNotificationNavigationInProgress = false;
+
+    if (!mounted || !_supportsNotificationOrderScreen) {
+      return;
+    }
+
+    // 이전 세대의 인증 결과는 현재 요청 상태에 반영하지 않음
+    if (generation != _notificationNavigationGeneration) {
+      debugPrint('🛡️ FCM 이전 세대 인증 종료 결과 무효화');
+
+      final cartProvider = context.read<CartProvider>();
+
+      // 로그아웃 진행 및 복구 대기 중에는 재처리하지 않음
+      if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+        return;
+      }
+
+      // 현재 세대에 보관된 새로운 요청이 있다면 재처리 예약
+      if (_hasPendingNotificationNavigation) {
+        debugPrint('▶️ FCM 이전 인증 종료 후 새로운 세대 요청 재처리');
+
+        _schedulePendingNotificationNavigation();
+      }
+
+      return;
+    }
+
+    // 처리 중 발생한 추가 요청 및 화면 변경 상태 확보
+    final hasAdditionalRequest = _hasAdditionalNotificationRequest;
+
+    final hasRouteChanged = _hasNotificationRouteChangedDuringProcessing;
+
+    // 현재 세대의 추가 요청 상태 초기화
+    _hasAdditionalNotificationRequest = false;
+    _hasNotificationRouteChangedDuringProcessing = false;
+
+    final cartProvider = context.read<CartProvider>();
+
+    // 인증 실패 또는 로그아웃 진행 시 보류 요청 폐기
+    if (!sessionValidated ||
+        memberId == null ||
+        token == null ||
+        cartProvider.isLogoutInProgressOrRecoveryPending) {
+      _clearPendingNotificationNavigation();
+      return;
+    }
+
+    // 추가 알림 요청을 기존 검증 세션에 연결
+    if (hasAdditionalRequest) {
+      _savePendingNotificationNavigation(memberId: memberId, token: token);
+    }
+
+    // 실제 보류 요청이 없으면 재처리하지 않음
+    if (!_hasPendingNotificationNavigation) {
+      return;
+    }
+
+    // 추가 요청 또는 화면 변경 발생 시에만 재처리 예약
+    if (hasAdditionalRequest || hasRouteChanged) {
+      debugPrint('▶️ FCM 인증 종료 후 보류 요청 재처리 예약');
+
+      _schedulePendingNotificationNavigation();
     }
   }
 
@@ -336,6 +1350,10 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
   // 현재 선택된 하단 메뉴
   late int _currentNavigationIndex;
 
+  // 153-15-5-6-5-10-4-6-5-6-6-2-6-1단계:
+  // Android FCM 보류 요청 재처리를 위한 이전 탭 상태 관리
+  int? _previousNotificationNavigationIndex;
+
   // 153-11-9-11-6-8-7-2단계: 상품 목록 화면 최초 방문 여부 관리
   bool _hasVisitedCategoryProducts = false;
   bool _hasVisitedSelectedBanchans = false;
@@ -369,8 +1387,45 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
   // FCM 전용 주문내역 화면 중복 생성 방지
   bool _isNotificationOrderScreenOpen = false;
 
+  // 153-15-5-6-5-10-4-6-5-4-1단계:
+  // FCM 전용 독립 주문내역 화면 Route 관리
+  MaterialPageRoute<void>? _notificationOrderRoute;
+
+  // 153-15-5-6-5-10-4-6-5-6-6-2-1단계:
+  // 관리자센터 진입 Route 및 작업 범위 관리
+  MaterialPageRoute<void>? _adminDashboardRoute;
   // FCM 알림 클릭 처리 중복 실행 방지
   bool _isNotificationNavigationInProgress = false;
+
+  // 153-15-5-6-5-10-4-6-5-6-5-5-4-1단계:
+  // 이전 비동기 FCM 인증 및 화면 이동 요청 무효화
+  int _notificationNavigationGeneration = 0;
+
+  // 153-15-5-6-5-10-4-6-5-6-5-5-5단계:
+  // 현재 실행 중인 FCM 인증 작업의 세대 번호 관리
+  int? _activeNotificationNavigationGeneration;
+
+  // 153-15-5-6-5-10-4-6-5-6-5-1단계:
+  // 인증 및 화면 이동 처리 중 추가 FCM 요청 감지
+  bool _hasAdditionalNotificationRequest = false;
+
+  // 인증 및 화면 이동 처리 중 최상단 화면 변경 감지
+  bool _hasNotificationRouteChangedDuringProcessing = false;
+
+  // 153-15-5-6-5-10-4-6-5-3-5-2단계:
+  // Android 관리자 FCM 화면 이동 보류 상태 관리
+
+  // 팝업 종료 이후 처리할 주문내역 이동 요청
+  bool _hasPendingNotificationNavigation = false;
+
+  // 보류 요청이 발생한 로그인 회원번호
+  String? _pendingNotificationMemberId;
+
+  // 보류 요청이 발생한 로그인 JWT
+  String? _pendingNotificationToken;
+
+  // 화면 변경 이후 이동 처리 예약 중복 방지
+  bool _isNotificationNavigationScheduled = false;
 
   // 지금 방송중인 상품만 보기 필터 스위치 상태
   bool _showOnlyLive = false;
@@ -523,6 +1578,16 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
 
       if (targetNotice == null) {
         debugPrint('❌ 공지사항을 찾을 수 없습니다. ID: $noticeId');
+
+        // 153-15-5-6-5-10-4-6-5-6-10-5-9-14-4-4단계:
+        // 삭제·비공개 등으로 조회할 수 없는 공지사항
+        // 알림 이동 요청 초기화
+        if (NotificationService.pendingNoticeId == noticeId) {
+          NotificationService.pendingNoticeId = null;
+
+          debugPrint('🧹 조회할 수 없는 공지사항 알림 이동 요청 초기화: $noticeId');
+        }
+
         return;
       }
 
@@ -546,21 +1611,67 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
   void initState() {
     super.initState();
 
+    // 153-15-5-6-5-10-4-6-5-3-5-6단계:
+    // Android FCM 전용 최상단 화면 변경 알림 구독
+    if (_supportsNotificationOrderScreen) {
+      NotificationNavigationObserver.instance.routeChanges.addListener(
+        _onNotificationRouteChanged,
+      );
+    }
+
     // 150-9-10-21: 로컬 알림 클릭 시 주문내역 화면으로 이동
     NotificationService.onNotificationTap = _openOrderTabFromNotification;
+
+    // 153-15-5-6-5-10-4-6-5-6-8-3단계:
+    // Android 관리자 전용 로컬 알림 클릭 콜백 연결
+    if (_supportsNotificationOrderScreen) {
+      NotificationService.onAdminOrderNotificationTap = () {
+        if (!mounted) {
+          return;
+        }
+
+        debugPrint('📦 Android 관리자 로컬 알림 클릭 처리 시작');
+
+        unawaited(_handleAdminOrderNotification());
+      };
+    }
 
     // 151-30단계: 공지사항 알림 클릭 시 해당 공지 상세 팝업 열기
     NotificationService.onNoticeTap = _openNoticeFromNotification;
 
     // 151-25단계: 백그라운드 FCM 알림 종류 구분
+    // 151-25단계: 백그라운드 FCM 알림 종류 구분
+    // 153-15-5-6-5-10-4-6-5-6-7단계:
+    // Android 관리자 전용 FCM 주문내역 화면 이동 연결
     _fcmOpenedSubscription = FirebaseMessaging.onMessageOpenedApp.listen((
       RemoteMessage message,
     ) {
+      if (!mounted) {
+        return;
+      }
+
       debugPrint('🔔 메인 화면에서 FCM 알림 클릭 감지');
       debugPrint('🔎 FCM 데이터: ${message.data}');
 
+      // 기존 알림 데이터 처리 유지
       NotificationService.handleNotificationData(message.data);
 
+      // Android 관리자 신규 주문 및 입금확인 요청 알림
+      if (_isAdminOrderNotification(message.data)) {
+        // 153-15-5-6-5-10-4-6-5-6-8-5-7-4단계:
+        // 관리자 알림 이동 요청이 차단된 경우 이동 처리 방지
+        if (!NotificationService.pendingAdminOrderNavigation) {
+          return;
+        }
+
+        debugPrint('📦 Android 관리자 전용 FCM 이동 요청');
+
+        unawaited(_handleAdminOrderNotification());
+
+        return;
+      }
+
+      // 기존 공지사항 알림 처리 유지
       final noticeId = NotificationService.pendingNoticeId;
 
       if (noticeId != null) {
@@ -570,6 +1681,7 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
           NotificationService.onNoticeTap!(noticeId);
         }
       } else {
+        // 기존 고객용 주문내역 이동 유지
         _openOrderTabFromNotification();
       }
     });
@@ -610,6 +1722,21 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
   // 145-35-4단계: 배너 자동 슬라이드 자원 정리
   @override
   void dispose() {
+    // 153-15-5-6-5-10-4-6-5-6-6-1단계:
+    // Android 관리자 FCM 전용 화면 이동 자원 정리
+    if (_supportsNotificationOrderScreen) {
+      // 최상단 화면 변경 알림 구독 해제
+      NotificationNavigationObserver.instance.routeChanges.removeListener(
+        _onNotificationRouteChanged,
+      );
+
+      // FCM 보류 요청 및 추가 요청 상태 초기화
+      _resetNotificationNavigationRequests();
+
+      // 화면 이동 예약 상태 초기화
+      _isNotificationNavigationScheduled = false;
+    }
+
     _bannerTimer?.cancel();
     _bannerPageController.dispose();
 
@@ -620,6 +1747,12 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
     NotificationService.onNotificationTap = null;
     // 151-31-1단계: 메인 화면 종료 시 공지사항 알림 콜백 해제
     NotificationService.onNoticeTap = null;
+
+    // 153-15-5-6-5-10-4-6-5-6-8-4단계:
+    // Android 관리자 전용 로컬 알림 클릭 콜백 해제
+    if (_supportsNotificationOrderScreen) {
+      NotificationService.onAdminOrderNotificationTap = null;
+    }
 
     // 153-11-9-11-6-8-6-5단계: 배너 상태 관리 자원 해제
     _bannerIndexNotifier.dispose();
@@ -963,8 +2096,184 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
     );
   }
 
+  // ==========================================
+  // 153-15-6-4-4-11-6-2단계:
+  // 개인 설정 내 정보 화면 이동
+  //
+  // 고객 및 관리자 공통 사용
+  // 기존 메인피드 및 선택된 탭 유지
+  // 로그아웃 진행 및 복구 대기 중 이동 차단
+  // 내 정보 화면 중복 생성 방지
+  // 기존 관리자 FCM 화면 이동 정책 유지
+  // ==========================================
+  Future<void> _openMemberProfileScreen() async {
+    // 기존 화면 종료 여부 확인
+    if (!mounted) return;
+
+    final cartProvider = context.read<CartProvider>();
+
+    // 로그아웃 진행 및 복구 대기 중 이동 차단
+    if (cartProvider.isLogoutInProgressOrRecoveryPending) {
+      return;
+    }
+
+    // 현재 메인피드가 최상단 화면인지 확인
+    final mainFeedRoute = ModalRoute.of(context);
+
+    if (mainFeedRoute == null ||
+        !mainFeedRoute.isActive ||
+        !mainFeedRoute.isCurrent) {
+      return;
+    }
+
+    // 기존 메인피드를 유지하면서 내 정보 화면 추가
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        settings: const RouteSettings(name: '/member/profile'),
+        maintainState: true,
+        builder: (_) => const MemberProfileScreen(),
+      ),
+    );
+  }
+
+  // ==========================================
+  // 153-15-6-4-2단계:
+  // 개인 설정 메뉴 연결을 위한 로그아웃 기능 분리
+  //
+  // 기존 장바구니 저장 기능 유지
+  // 기존 FCM 토큰 해제 기능 유지
+  // Android 관리자 알림 이동 요청 초기화 유지
+  // 기존 로그아웃 실패 및 예외 처리 유지
+  // 기존 로그인 화면 이동 방식 유지
+  // ==========================================
+
+  void _showLogoutDialog() {
+    showDialog(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('로그아웃'),
+          content: const Text('정말 로그아웃하시겠습니까?'),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.pop(dialogContext);
+              },
+              child: const Text('취소'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                // 비동기 작업 전에 장바구니 Provider 확보
+                final cartProvider = context.read<CartProvider>();
+
+                // 로그아웃 확인창 닫기
+                Navigator.pop(dialogContext);
+
+                try {
+                  // 153-15-5-6-5-10-4-6-5-6-5-5-3단계:
+                  // 로그아웃 시작 전 Android 관리자 FCM 이동 요청 초기화
+                  if (_supportsNotificationOrderScreen) {
+                    _resetNotificationNavigationRequests();
+                  }
+
+                  final loggedOut = await cartProvider.logoutWithCartSaved(
+                    beforeLogout: (memberId, jwtToken) async {
+                      // 로그아웃 대상 회원의 FCM 연결 해제 및 기기 토큰 삭제
+                      final fcmReleased =
+                          await NotificationService.unregisterAndDeleteToken(
+                            expectedMemberId: memberId,
+                            expectedToken: jwtToken,
+                          );
+
+                      if (!fcmReleased) {
+                        debugPrint('⚠️ FCM 연결 해제 또는 기기 토큰 삭제 실패');
+                      }
+                    },
+                  );
+
+                  // 5-7-4-6단계:
+                  // 로그아웃 중단 및 실패 고객 안내
+                  // 153-15-6-4-2-1단계: State 생명주기 보호
+                  if (!mounted) return;
+
+                  if (!loggedOut) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                          '로그아웃을 완료하지 못했어요.\n'
+                          '잠시 후 다시 시도해 주세요.',
+                        ),
+                        backgroundColor: Color(0xFF80501F),
+                        duration: Duration(seconds: 4),
+                      ),
+                    );
+
+                    return;
+                  }
+                } catch (e) {
+                  debugPrint('⚠️ 로그아웃 처리 실패: ${e.runtimeType}');
+
+                  // 153-15-6-4-2-1단계: State 생명주기 보호
+                  if (!mounted) return;
+
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        '로그아웃 처리 중 문제가 발생했어요.\n'
+                        '잠시 후 다시 시도해 주세요.',
+                      ),
+                      backgroundColor: Color(0xFF80501F),
+                      duration: Duration(seconds: 4),
+                    ),
+                  );
+
+                  return;
+                }
+
+                // 153-15-6-4-2-1단계:
+                // 로그인 화면 이동 전 State 생명주기 최종 확인
+                if (!mounted) return;
+
+                // 로그인 화면으로 이동
+                Navigator.pushAndRemoveUntil(
+                  context,
+                  MaterialPageRoute(builder: (context) => const LoginScreen()),
+                  (route) => false,
+                );
+              },
+              child: const Text('로그아웃'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    // 153-15-5-6-5-10-4-6-5-6-6-2-6-1단계:
+    // Android 메인 화면 탭 변경 감지
+    if (_supportsNotificationOrderScreen) {
+      final previousIndex = _previousNotificationNavigationIndex;
+
+      // 현재 탭 상태 기록
+      _previousNotificationNavigationIndex = _currentNavigationIndex;
+
+      // 장바구니 작업 종료 여부 확인
+      if (previousIndex == _cartTabIndex &&
+          _currentNavigationIndex != _cartTabIndex) {
+        final generation = _notificationNavigationGeneration;
+
+        // 화면 갱신 완료 이후 보류 요청 재처리 확인
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || generation != _notificationNavigationGeneration) {
+            return;
+          }
+
+          _checkPendingNotificationAfterTabChange();
+        });
+      }
+    }
     // 153-11-9-11-6-8-7-3단계: 상품 목록 최초 방문 여부 확인
     if (_currentNavigationIndex == 4) {
       _hasVisitedCategoryProducts = true;
@@ -1081,10 +2390,13 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                 ),
               ),
               const SizedBox(width: 9),
+              // 153-15-6-2-3단계:
+              // 브랜드명 및 소개 문구 가로 배치
+              // 좁은 화면에서 소개 문구 넘침 방지
               const Flexible(
-                child: Column(
+                child: Row(
                   mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
                     Text(
                       '젊은할미',
@@ -1096,11 +2408,17 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                         color: Colors.white,
                       ),
                     ),
-                    Text(
-                      '정성을 담은 집밥 이야기',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 10, color: Color(0xFFF5D5A9)),
+                    SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        '정성을 담은 집밥 이야기',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: Color(0xFFF5D5A9),
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -1122,12 +2440,26 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                   size: 28,
                 ),
                 onPressed: () async {
-                  await Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (context) => const AdminDashboardScreen(),
-                    ),
+                  // 153-15-5-6-5-10-4-6-5-6-6-2-2단계:
+                  // 관리자센터 Route 생성 및 Android FCM 작업 범위 관리
+                  final route = MaterialPageRoute<void>(
+                    builder: (context) => const AdminDashboardScreen(),
                   );
+
+                  // Android에서만 관리자센터 Route 보관
+                  if (_supportsNotificationOrderScreen) {
+                    _adminDashboardRoute = route;
+                  }
+
+                  try {
+                    // 기존 관리자센터 화면 이동
+                    await Navigator.push<void>(context, route);
+                  } finally {
+                    // 기존 관리자센터 Route 종료 시 관리 상태 초기화
+                    if (identical(_adminDashboardRoute, route)) {
+                      _adminDashboardRoute = null;
+                    }
+                  }
 
                   if (!mounted) return;
 
@@ -1149,253 +2481,86 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                   await _fetchBanners();
                 },
               ),
-            // 143-11-13: 관리자 상품 관리 통합 메뉴
-            // if (_isAdmin)
-            //   PopupMenuButton<String>(
-            //     tooltip: '상품 관리자 메뉴',
-            //     icon: const Icon(
-            //       Icons.admin_panel_settings,
-            //       color: Colors.white,
-            //       size: 28,
-            //     ),
-            //     onSelected: (value) async {
-            //       // 148-3-4단계: 관리자 상품등록 화면 이동
-            //       if (value == 'productRegister') {
-            //         await Navigator.push(
-            //           context,
-            //           MaterialPageRoute(
-            //             builder: (context) => const ProductRegisterScreen(),
-            //           ),
-            //         );
-            //       } else if (value == 'live') {
-            //         await Navigator.push(
-            //           context,
-            //           MaterialPageRoute(
-            //             builder: (context) => const LiveProductAdminScreen(),
-            //           ),
-            //         );
-            //       } else if (value == 'recommended') {
-            //         await Navigator.push(
-            //           context,
-            //           MaterialPageRoute(
-            //             builder: (context) =>
-            //                 const RecommendedProductAdminScreen(),
-            //           ),
-            //         );
-            //       } else if (value == 'todayPrepared') {
-            //         await Navigator.push(
-            //           context,
-            //           MaterialPageRoute(
-            //             builder: (context) => const TodayPreparedAdminScreen(),
-            //           ),
-            //         );
-            //       } else if (value == 'notice') {
-            //         await Navigator.push(
-            //           context,
-            //           MaterialPageRoute(
-            //             builder: (context) => const AdminNoticeScreen(),
-            //           ),
-            //         );
-            //       } else if (value == 'banner') {
-            //         await Navigator.push(
-            //           context,
-            //           MaterialPageRoute(
-            //             builder: (context) => const AdminBannerScreen(),
-            //           ),
-            //         );
-            //       }
 
-            //       if (!mounted) return;
-
-            //       // 관리 화면에서 돌아오면 상품 목록 새로고침
-            //       await _refreshBanchanList();
-
-            //       // 공지사항도 최신 데이터로 새로고침
-            //       await _fetchNotices();
-
-            //       // 145-34-12단계: 공개 배너도 최신 데이터로 새로고침
-            //       await _fetchBanners();
-            //     },
-            //     itemBuilder: (context) => const [
-            //       // 148-3-1단계: 관리자 상품등록 메뉴
-            //       PopupMenuItem<String>(
-            //         value: 'productRegister',
-            //         child: Row(
-            //           children: [
-            //             Icon(Icons.add_box_outlined, color: Color(0xFFF47B08)),
-            //             SizedBox(width: 12),
-            //             Text('상품등록'),
-            //           ],
-            //         ),
-            //       ),
-
-            //       PopupMenuItem<String>(
-            //         value: 'notice',
-            //         child: Row(
-            //           children: [
-            //             Icon(Icons.campaign_outlined, color: Color(0xFFF47B08)),
-            //             SizedBox(width: 12),
-            //             Text('공지사항 관리'),
-            //           ],
-            //         ),
-            //       ),
-
-            //       PopupMenuItem<String>(
-            //         value: 'banner',
-            //         child: Row(
-            //           children: [
-            //             Icon(
-            //               Icons.view_carousel_outlined,
-            //               color: Color(0xFFF47B08),
-            //             ),
-            //             SizedBox(width: 12),
-            //             Text('배너 관리'),
-            //           ],
-            //         ),
-            //       ),
-
-            //       PopupMenuItem<String>(
-            //         value: 'live',
-            //         child: Row(
-            //           children: [
-            //             Icon(Icons.live_tv, color: Color(0xFFF47B08)),
-            //             SizedBox(width: 12),
-            //             Text('라이브 상품 관리'),
-            //           ],
-            //         ),
-            //       ),
-
-            //       PopupMenuItem<String>(
-            //         value: 'recommended',
-            //         child: Row(
-            //           children: [
-            //             Icon(Icons.star, color: Color(0xFFF47B08)),
-            //             SizedBox(width: 12),
-            //             Text('추천 반찬 관리'),
-            //           ],
-            //         ),
-            //       ),
-
-            //       // 146-2-8-5-7-3-2단계: 오늘 준비한 반찬 관리
-            //       PopupMenuItem<String>(
-            //         value: 'todayPrepared',
-            //         child: Row(
-            //           children: [
-            //             Icon(Icons.restaurant_menu, color: Color(0xFFF47B08)),
-            //             SizedBox(width: 12),
-            //             Text('지금 준비된 반찬 관리'),
-            //           ],
-            //         ),
-            //       ),
-            //     ],
-            //   ),
-            IconButton(
-              icon: const Icon(Icons.assignment, color: Colors.white, size: 28),
-              onPressed: () {
-                setState(() {
-                  _currentNavigationIndex = _orderTabIndex;
-                });
-                _orderListKey.currentState?.refreshOrders();
-
-                // Navigator.push(context, MaterialPageRoute(builder: (context) => const OrderListScreen()));
+            // 153-15-6-2-1단계:
+            // 하단 주문내역 메뉴와 중복되는 상단 주문내역 버튼 제거
+            // 기존 하단 주문내역 및 FCM 화면 이동 기능 유지
+            // ==========================================
+            // 153-15-6-4-3단계:
+            // 상단 개인 설정 팝업 메뉴
+            //
+            // 기존 로그아웃 함수 재사용
+            // 관리자 및 일반 고객 공통 사용
+            // 기존 관리자센터 버튼 유지
+            // ==========================================
+            PopupMenuButton<String>(
+              tooltip: '개인 설정',
+              icon: const Icon(
+                Icons.account_circle_outlined,
+                color: Colors.white,
+                size: 28,
+              ),
+              position: PopupMenuPosition.under,
+              color: Colors.white,
+              elevation: 6,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              // 153-15-6-4-4-11-6-3단계:
+              // 개인 설정 메뉴별 기능 연결
+              onSelected: (value) {
+                if (value == 'profile') {
+                  _openMemberProfileScreen();
+                } else if (value == 'logout') {
+                  _showLogoutDialog();
+                }
               },
-            ),
-            IconButton(
-              tooltip: '로그아웃',
-              icon: const Icon(Icons.logout, color: Colors.white, size: 28),
-              onPressed: () {
-                showDialog(
-                  context: context,
-                  builder: (dialogContext) {
-                    return AlertDialog(
-                      title: const Text('로그아웃'),
-                      content: const Text('정말 로그아웃하시겠습니까?'),
-                      actions: [
-                        TextButton(
-                          onPressed: () {
-                            Navigator.pop(dialogContext);
-                          },
-                          child: const Text('취소'),
-                        ),
-                        ElevatedButton(
-                          onPressed: () async {
-                            // 비동기 작업 전에 장바구니 Provider 확보
-                            final cartProvider = context.read<CartProvider>();
+              itemBuilder: (context) => [
+                const PopupMenuItem<String>(
+                  enabled: false,
+                  child: Text(
+                    '개인 설정',
+                    style: TextStyle(
+                      color: Color(0xFF244C3A),
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+                const PopupMenuDivider(),
 
-                            // 로그아웃 확인창 닫기
-                            Navigator.pop(dialogContext);
+                // ==========================================
+                // 153-15-6-4-4-11-6-3단계:
+                // 고객 및 관리자 공통 내 정보 메뉴
+                // ==========================================
+                const PopupMenuItem<String>(
+                  value: 'profile',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.person_outline,
+                        color: Color(0xFF244C3A),
+                        size: 22,
+                      ),
+                      SizedBox(width: 12),
+                      Text('내 정보', style: TextStyle(color: Color(0xFF244C3A))),
+                    ],
+                  ),
+                ),
 
-                            try {
-                              final loggedOut = await cartProvider
-                                  .logoutWithCartSaved(
-                                    beforeLogout: (memberId, jwtToken) async {
-                                      // 로그아웃 대상 회원의 FCM 연결 해제 및 기기 토큰 삭제
-                                      final fcmReleased =
-                                          await NotificationService.unregisterAndDeleteToken(
-                                            expectedMemberId: memberId,
-                                            expectedToken: jwtToken,
-                                          );
+                const PopupMenuDivider(),
 
-                                      if (!fcmReleased) {
-                                        debugPrint(
-                                          '⚠️ FCM 연결 해제 또는 기기 토큰 삭제 실패',
-                                        );
-                                      }
-                                    },
-                                  );
-                              // 5-7-4-6단계:
-                              // 로그아웃 중단 및 실패 고객 안내
-                              if (!context.mounted) return;
-
-                              if (!loggedOut) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text(
-                                      '로그아웃을 완료하지 못했어요.\n'
-                                      '잠시 후 다시 시도해 주세요.',
-                                    ),
-                                    backgroundColor: Color(0xFF80501F),
-                                    duration: Duration(seconds: 4),
-                                  ),
-                                );
-
-                                return;
-                              }
-                            } catch (e) {
-                              debugPrint('⚠️ 로그아웃 처리 실패: ${e.runtimeType}');
-
-                              if (!context.mounted) return;
-
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text(
-                                    '로그아웃 처리 중 문제가 발생했어요.\n'
-                                    '잠시 후 다시 시도해 주세요.',
-                                  ),
-                                  backgroundColor: Color(0xFF80501F),
-                                  duration: Duration(seconds: 4),
-                                ),
-                              );
-
-                              return;
-                            }
-
-                            // 로그인 화면으로 이동
-                            Navigator.pushAndRemoveUntil(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => const LoginScreen(),
-                              ),
-                              (route) => false,
-                            );
-                          },
-                          child: const Text('로그아웃'),
-                        ),
-                      ],
-                    );
-                  },
-                );
-              },
+                const PopupMenuItem<String>(
+                  value: 'logout',
+                  child: Row(
+                    children: [
+                      Icon(Icons.logout, color: Color(0xFFC62828), size: 22),
+                      SizedBox(width: 12),
+                      Text('로그아웃', style: TextStyle(color: Color(0xFFC62828))),
+                    ],
+                  ),
+                ),
+              ],
             ),
             const SizedBox(width: 8),
           ],
@@ -1648,33 +2813,33 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
                 _buildCategoryListTile(
                   '전체 상품',
                   '모든 반찬 한눈에 보기',
-                  'assets/images/categories/category_all.png',
+                  'assets/images/categories/category_all.webp',
                 ),
                 _buildCategoryListTile(
                   '탕/국',
                   '든든한 집밥 국물요리',
-                  'assets/images/categories/category_soup.png',
+                  'assets/images/categories/category_soup.webp',
                 ),
                 _buildCategoryListTile(
                   '찌개/조림',
                   '얼큰하고 깊은 맛',
-                  'assets/images/categories/category_stew.png',
+                  'assets/images/categories/category_stew.webp',
                 ),
                 _buildCategoryListTile(
                   '밑반찬',
                   '매일 먹어도 좋은 반찬',
-                  'assets/images/categories/category_side.png',
+                  'assets/images/categories/category_side.webp',
                 ),
                 _buildCategoryListTile(
                   '김치',
                   '우리 집 밥상의 기본',
-                  'assets/images/categories/category_kimchi.png',
+                  'assets/images/categories/category_kimchi.webp',
                 ),
                 // 148-3-7-7단계: 기타 카테고리
                 _buildCategoryListTile(
                   '기타',
                   '다양한 별미와 특별한 먹거리',
-                  'assets/images/categories/category_all.png',
+                  'assets/images/categories/category_etc.png',
                 ),
               ],
             ),
@@ -1711,11 +2876,14 @@ class _MainFeedScreenState extends State<MainFeedScreen> {
   // 146-2-5-2단계: 장터홈 음식 사진 카테고리 바로가기
   Widget _buildHomeCategoryShortcuts() {
     final homeCategories = [
-      {'title': '전체', 'image': 'assets/images/categories/category_all.png'},
-      {'title': '탕/국', 'image': 'assets/images/categories/category_soup.png'},
-      {'title': '찌개/조림', 'image': 'assets/images/categories/category_stew.png'},
-      {'title': '밑반찬', 'image': 'assets/images/categories/category_side.png'},
-      {'title': '김치', 'image': 'assets/images/categories/category_kimchi.png'},
+      {'title': '전체', 'image': 'assets/images/categories/category_all.webp'},
+      {'title': '탕/국', 'image': 'assets/images/categories/category_soup.webp'},
+      {
+        'title': '찌개/조림',
+        'image': 'assets/images/categories/category_stew.webp',
+      },
+      {'title': '밑반찬', 'image': 'assets/images/categories/category_side.webp'},
+      {'title': '김치', 'image': 'assets/images/categories/category_kimchi.webp'},
     ];
 
     return Padding(

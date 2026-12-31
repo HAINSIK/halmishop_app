@@ -11,6 +11,8 @@ import 'package:flutter/foundation.dart';
 
 import '../services/admin_notification_polling_service.dart';
 
+import 'package:shared_preferences/shared_preferences.dart';
+
 import 'package:provider/provider.dart';
 
 import '../cart_provider.dart';
@@ -28,6 +30,11 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
 
   // 자동 로그인 중복 실행 보호
   bool _isCheckingLogin = false;
+
+  // 153-15-5-6-5-10-4-6-5-6-8-5-5-5단계:
+  // 관리자 초기 알림 자동 로그인 재시도 세션 보호
+  String? _initialAdminNotificationMemberId;
+  String? _initialAdminNotificationToken;
 
   late final AnimationController _loadingController;
   late final AnimationController _circleController;
@@ -118,6 +125,10 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
       if (NotificationService.isFcmLogoutRecoveryPending) {
         debugPrint('⚠️ 로그아웃 복구 대기 중 자동 로그인 차단');
 
+        // 153-15-5-6-5-10-4-6-5-6-8-5-5-2단계:
+        // 로그아웃 복구 대기 중 관리자 초기 알림 이동 요청 제거
+        NotificationService.pendingAdminOrderNavigation = false;
+
         Navigator.pushReplacement(
           context,
           MaterialPageRoute(builder: (context) => const LoginScreen()),
@@ -147,6 +158,10 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
 
       // 저장된 로그인 정보가 없으면 로그인 화면 이동
       if (!hasLogin) {
+        // 153-15-5-6-5-10-4-6-5-6-8-5-5-2단계:
+        // 저장된 로그인 정보가 없으면 관리자 초기 알림 요청 제거
+        NotificationService.pendingAdminOrderNavigation = false;
+
         context.read<CartProvider>().clearCartForAccountChange();
 
         Navigator.pushReplacement(
@@ -163,6 +178,13 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
       if (!mounted) return;
 
       if (memberId == null) {
+        // 153-15-5-6-5-10-4-6-5-6-8-5-8-3단계:
+        // 회원번호 확보 실패 시 관리자 초기 알림 요청 제거
+        NotificationService.pendingAdminOrderNavigation = false;
+
+        _initialAdminNotificationMemberId = null;
+        _initialAdminNotificationToken = null;
+
         setState(() {
           _connectionFailed = true;
         });
@@ -178,11 +200,41 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
       if (!mounted) return;
 
       if (token == null) {
+        // 153-15-5-6-5-10-4-6-5-6-8-5-8-3단계:
+        // JWT 확보 실패 시 관리자 초기 알림 요청 제거
+        NotificationService.pendingAdminOrderNavigation = false;
+
+        _initialAdminNotificationMemberId = null;
+        _initialAdminNotificationToken = null;
+
         setState(() {
           _connectionFailed = true;
         });
 
         return;
+      }
+
+      // 153-15-5-6-5-10-4-6-5-6-8-5-5-5단계:
+      // 관리자 초기 알림 요청을 최초 자동 로그인 세션에 연결
+      if (NotificationService.pendingAdminOrderNavigation) {
+        if (_initialAdminNotificationMemberId == null &&
+            _initialAdminNotificationToken == null) {
+          _initialAdminNotificationMemberId = memberId;
+          _initialAdminNotificationToken = token;
+        } else if (_initialAdminNotificationMemberId != memberId ||
+            _initialAdminNotificationToken != token) {
+          // 자동 로그인 재시도 사이에 인증정보가 변경된 경우
+          // 이전 관리자 알림 이동 요청 제거
+          NotificationService.pendingAdminOrderNavigation = false;
+
+          _initialAdminNotificationMemberId = null;
+          _initialAdminNotificationToken = null;
+
+          debugPrint('⚠️ 자동 로그인 재시도 중 관리자 알림 세션 변경');
+        }
+      } else {
+        _initialAdminNotificationMemberId = null;
+        _initialAdminNotificationToken = null;
       }
 
       // 서버 JWT 인증 확인
@@ -205,6 +257,10 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
       if (verifiedToken == null || verifiedToken != token) {
         debugPrint('⚠️ 자동 로그인 서버 인증 중 로그인 정보 변경');
 
+        // 153-15-5-6-5-10-4-6-5-6-8-5-5-3단계:
+        // 서버 인증 중 세션 변경 시 관리자 초기 알림 요청 제거
+        NotificationService.pendingAdminOrderNavigation = false;
+
         setState(() {
           _connectionFailed = true;
         });
@@ -218,6 +274,10 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
       // 인증 만료 또는 인증 거부 시 대상 회원 인증정보만 삭제
       if (statusCode == 401 || statusCode == 403) {
         debugPrint('자동 로그인 실패: JWT 인증 만료 또는 무효');
+
+        // 153-15-5-6-5-10-4-6-5-6-8-5-5-2단계:
+        // 서버 인증 만료 및 거부 시 관리자 초기 알림 요청 제거
+        NotificationService.pendingAdminOrderNavigation = false;
 
         // 서버 인증을 요청했던 회원 및 JWT 지정 삭제
         final loggedOut = await authService.logoutIfSessionMatches(
@@ -303,6 +363,10 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
       if (currentToken == null || currentToken != token) {
         debugPrint('⚠️ 자동 로그인 복원 중 인증정보 변경');
 
+        // 153-15-5-6-5-10-4-6-5-6-8-5-5-3단계:
+        // 장바구니 복원 중 세션 변경 시 관리자 초기 알림 요청 제거
+        NotificationService.pendingAdminOrderNavigation = false;
+
         cartProvider.clearCartForAccountChange();
 
         setState(() {
@@ -333,6 +397,11 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
       if (!mounted) return;
 
       if (fcmCurrentToken == null || fcmCurrentToken != token) {
+        // 153-15-5-6-5-10-4-6-5-6-8-5-5-3단계:
+        // FCM 세션 활성화 중 인증정보 변경 시
+        // 관리자 초기 알림 요청 제거
+        NotificationService.pendingAdminOrderNavigation = false;
+
         throw StateError('FCM 세션 활성화 중 로그인 인증정보 변경');
       }
 
@@ -357,11 +426,71 @@ class _AutoLoginScreenState extends State<AutoLoginScreen>
         );
       }
 
-      // 푸시 알림 클릭 여부 확인
-      final bool openOrderTab = NotificationService.pendingOpenOrderTab;
+      // 153-15-5-6-5-10-4-6-5-6-8-5-5-4단계:
+      // 정상 자동 로그인 후 관리자 초기 알림 이동 권한 확인
+      bool openAdminOrderTab = false;
+
+      if (NotificationService.pendingAdminOrderNavigation) {
+        final prefs = await SharedPreferences.getInstance();
+
+        if (!mounted) return;
+
+        final latestToken = await AuthService.captureOrderToken(
+          expectedMemberId: memberId,
+        );
+
+        if (!mounted) return;
+
+        // 관리자 초기 알림 이동 처리 중 인증정보 변경 보호
+        if (latestToken == null || latestToken != token) {
+          NotificationService.pendingAdminOrderNavigation = false;
+
+          cartProvider.clearCartForAccountChange();
+
+          setState(() {
+            _connectionFailed = true;
+          });
+
+          return;
+        }
+
+        // 153-15-5-6-5-10-4-6-5-6-8-5-8-3단계:
+        // 기존 서버 인증 결과 및 관리자 초기 알림 세션 최종 검증
+        openAdminOrderTab =
+            !kIsWeb &&
+            defaultTargetPlatform == TargetPlatform.android &&
+            NotificationService.pendingAdminOrderNavigation &&
+            _initialAdminNotificationMemberId == memberId &&
+            _initialAdminNotificationToken == token &&
+            statusCode == 200 &&
+            fcmSessionActivated &&
+            prefs.getString('member_id') == memberId &&
+            prefs.getString('jwt_token') == token &&
+            prefs.getString('member_role') == 'ADMIN' &&
+            !cartProvider.isLogoutInProgressOrRecoveryPending &&
+            !NotificationService.isFcmLogoutInProgress &&
+            !NotificationService.isFcmLogoutRecoveryPending;
+
+        debugPrint(
+          '🔍 자동 로그인 후 관리자 주문내역 이동 허용: '
+          '$openAdminOrderTab',
+        );
+
+        // 관리자 초기 알림 이동 요청 1회 소비
+        NotificationService.pendingAdminOrderNavigation = false;
+
+        // 관리자 초기 알림 재시도 세션 정보 제거
+        _initialAdminNotificationMemberId = null;
+        _initialAdminNotificationToken = null;
+      }
+
+      // 기존 고객용 알림 및 관리자 초기 알림 이동 통합
+      final bool openOrderTab =
+          NotificationService.pendingOpenOrderTab || openAdminOrderTab;
 
       debugPrint('🔍 자동 로그인 후 주문내역 이동 여부: $openOrderTab');
-      // 알림 이동 요청 초기화
+
+      // 기존 고객용 알림 이동 요청 초기화
       NotificationService.pendingOpenOrderTab = false;
 
       Navigator.pushReplacement(

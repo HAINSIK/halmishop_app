@@ -65,6 +65,10 @@ class NotificationService {
     _fcmSessionVersion++;
 
     if (pending) {
+      // 153-15-5-6-5-10-4-6-5-6-8-5-8-2단계:
+      // 인증정보 복구 대기 진입 시 관리자 초기 알림 요청 제거
+      pendingAdminOrderNavigation = false;
+
       debugPrint('🔒 FCM 인증정보 복구 대기 잠금 활성화');
     } else {
       debugPrint('🔓 FCM 인증정보 복구 대기 잠금 해제');
@@ -87,6 +91,10 @@ class NotificationService {
     }
 
     _isFcmLogoutInProgress = true;
+
+    // 153-15-5-6-5-10-4-6-5-6-8-5-7-2단계:
+    // FCM 로그아웃 시작 시 관리자 초기 알림 이동 요청 제거
+    pendingAdminOrderNavigation = false;
 
     // 이전 세션에서 시작된 FCM 등록 요청 무효화
     _fcmSessionVersion++;
@@ -154,6 +162,10 @@ class NotificationService {
   // 150-9-10-12: 푸시 알림 클릭으로 주문내역 이동 요청 여부
   static bool pendingOpenOrderTab = false;
 
+  // 153-15-5-6-5-10-4-6-5-6-8-5-2단계:
+  // Android 관리자 초기 알림 주문내역 이동 요청 별도 관리
+  static bool pendingAdminOrderNavigation = false;
+
   // 151-22단계: 공지사항 알림 클릭 시 이동할 공지사항 ID
   static int? pendingNoticeId;
 
@@ -162,6 +174,10 @@ class NotificationService {
 
   // 150-9-10-20: 로컬 알림 클릭 시 메인 화면에 전달할 콜백
   static VoidCallback? onNotificationTap;
+
+  // 153-15-5-6-5-10-4-6-5-6-8-1단계:
+  // Android 관리자 주문 관련 로컬 알림 클릭 전용 콜백
+  static VoidCallback? onAdminOrderNotificationTap;
 
   // 150-9-5-11: 젊은할미 전용 Android 알림 채널
   static final FlutterLocalNotificationsPlugin _localNotifications =
@@ -178,19 +194,50 @@ class NotificationService {
       );
 
   // 151-23단계: FCM 알림 종류에 따라 이동 대상 저장
+  // 153-15-5-6-5-10-4-6-5-6-8-5-3단계:
+  // Android 관리자 주문 알림 및 기존 고객용 알림 이동 분리
   static void handleNotificationData(Map<String, dynamic> data) {
-    final type = data['type']?.toString().toUpperCase();
+    final type = data['type']?.toString().trim().toUpperCase();
+
     final noticeId = int.tryParse(data['targetId']?.toString() ?? '');
 
+    // 이전 알림 이동 요청 초기화
+    pendingOpenOrderTab = false;
+    pendingAdminOrderNavigation = false;
+    pendingNoticeId = null;
+
+    // Android 관리자 주문 관련 알림 확인
+    final isAdminOrderNotification =
+        !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        (type == 'NEW_ORDER' || type == 'PAYMENT_REQUEST');
+
+    if (isAdminOrderNotification) {
+      // 153-15-5-6-5-10-4-6-5-6-8-5-7-3단계:
+      // 로그아웃 진행 및 복구 대기 중 관리자 알림 이동 차단
+      if (_isFcmLogoutInProgress || isFcmLogoutRecoveryPending) {
+        pendingAdminOrderNavigation = false;
+
+        debugPrint('⚠️ 로그아웃 진행 또는 복구 대기 중 관리자 알림 이동 차단');
+
+        return;
+      }
+
+      // 관리자 전용 주문내역 이동 요청 저장
+      pendingAdminOrderNavigation = true;
+
+      debugPrint('📦 관리자 전용 주문내역 알림 이동 요청');
+
+      return;
+    }
+
     if (type == 'NOTICE' && noticeId != null && noticeId > 0) {
-      // 공지사항 알림
-      pendingOpenOrderTab = false;
+      // 기존 공지사항 알림 처리
       pendingNoticeId = noticeId;
 
       debugPrint('📢 공지사항 알림 이동 요청: $noticeId');
     } else {
-      // 기존 주문·배송 알림 및 기타 알림
-      pendingNoticeId = null;
+      // 기존 고객용 주문·배송 알림 및 기타 알림
       pendingOpenOrderTab = true;
 
       debugPrint('📦 주문내역 알림 이동 요청');
@@ -508,6 +555,46 @@ class NotificationService {
             // 알림 종류 및 이동 대상 저장
             handleNotificationData(data);
 
+            // 153-15-5-6-5-10-4-6-5-6-8-2단계:
+            // Android 관리자 주문 관련 로컬 알림 클릭 분기
+            final notificationType = data['type']
+                ?.toString()
+                .trim()
+                .toUpperCase();
+
+            final isAdminOrderNotification =
+                !kIsWeb &&
+                defaultTargetPlatform == TargetPlatform.android &&
+                (notificationType == 'NEW_ORDER' ||
+                    notificationType == 'PAYMENT_REQUEST');
+
+            if (isAdminOrderNotification) {
+              pendingOpenOrderTab = false;
+
+              // 153-15-5-6-5-10-4-6-5-6-8-5-7-4단계:
+              // 관리자 알림 이동 요청이 차단된 경우 콜백 호출 방지
+              if (!pendingAdminOrderNavigation) {
+                return;
+              }
+
+              debugPrint('📦 Android 관리자 전용 로컬 알림 이동 요청');
+
+              final adminCallback = onAdminOrderNotificationTap;
+
+              if (adminCallback != null) {
+                adminCallback();
+              } else {
+                // 153-15-5-6-5-10-4-6-5-6-8-5-7-4단계:
+                // 실행 중 콜백 미등록 상태의 관리자 이동 요청 제거
+                pendingAdminOrderNavigation = false;
+
+                debugPrint('⚠️ 관리자 전용 로컬 알림 콜백 미등록');
+              }
+
+              return;
+            }
+
+            // 기존 공지사항 및 고객용 주문·배송 알림 처리 유지
             final noticeId = pendingNoticeId;
 
             if (noticeId != null) {
@@ -558,6 +645,38 @@ class NotificationService {
         debugPrint('FCM 알림 데이터: ${initialMessage.data}');
 
         handleNotificationData(initialMessage.data);
+      }
+
+      // 153-15-5-6-5-10-4-6-5-6-8-5-4단계:
+      // Android 로컬 알림 클릭으로 종료된 앱을 실행한 경우 처리
+      if (initialMessage == null &&
+          !kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.android) {
+        try {
+          final launchDetails = await _localNotifications
+              .getNotificationAppLaunchDetails();
+
+          if (launchDetails?.didNotificationLaunchApp == true) {
+            final payload = launchDetails?.notificationResponse?.payload;
+
+            if (payload != null && payload.isNotEmpty) {
+              final decoded = jsonDecode(payload);
+
+              if (decoded is Map<String, dynamic>) {
+                debugPrint('🔔 로컬 알림 클릭 감지 (앱 종료 상태)');
+
+                // 기존 공통 알림 종류 판별 및 이동 요청 저장
+                handleNotificationData(decoded);
+              } else {
+                debugPrint('⚠️ 초기 로컬 알림 데이터 형식 불일치');
+              }
+            } else {
+              debugPrint('⚠️ 초기 로컬 알림 payload 없음');
+            }
+          }
+        } catch (error) {
+          debugPrint('⚠️ 초기 로컬 알림 처리 실패: ${error.runtimeType}');
+        }
       }
 
       // 150-9-7-3: 앱 실행 중 FCM 메시지 수신

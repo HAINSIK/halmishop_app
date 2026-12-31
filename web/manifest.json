@@ -1,11 +1,11 @@
 {
-    "name": "halmishop_app",
-    "short_name": "halmishop_app",
+    "name": "젊은할미 반찬가게",
+    "short_name": "젊은할미",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#F8F4E9",
+    "theme_color": "#244C3A",
+    "description": "젊은할미 반찬가게 - 정성을 담은 집밥 이야기",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

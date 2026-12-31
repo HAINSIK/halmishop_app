@@ -1,5 +1,9 @@
 import 'package:flutter/material.dart';
 
+// 153-15-6-4-3-2-1단계:
+// 로그인 화면 상태 표시줄 스타일 제어
+import 'package:flutter/services.dart';
+
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -86,6 +90,10 @@ class _LoginScreenState extends State<LoginScreen> {
   void _handleLogin() async {
     // 로그인 중복 실행 차단
     if (_isLoading) return;
+
+    // 153-15-5-6-5-10-4-6-5-6-8-5-7-5단계:
+    // 수동 로그인 시작 시 이전 관리자 초기 알림 요청 제거
+    NotificationService.pendingAdminOrderNavigation = false;
 
     if (!_formKey.currentState!.validate()) return;
 
@@ -316,6 +324,10 @@ class _LoginScreenState extends State<LoginScreen> {
         const SnackBar(content: Text('젊은할미반찬가게에 오신 것을 환영합니다! ❤️')),
       );
 
+      // 153-15-5-6-5-10-4-6-5-6-8-5-7-5단계:
+      // 수동 로그인 처리 중 발생한 관리자 초기 알림 요청 제거
+      NotificationService.pendingAdminOrderNavigation = false;
+
       // 로그인 및 장바구니 복원 완료 후 메인 화면 이동
       Navigator.pushReplacement(
         context,
@@ -346,377 +358,391 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFFF8F4E9),
-      resizeToAvoidBottomInset: false,
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : SafeArea(
-              top: true,
-              bottom: true,
-              child: Stack(
-                children: [
-                  // 백그라운드 장식 이미지
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      child: Image.asset(
-                        'assets/images/login/login_background.png',
-                        fit: BoxFit.cover,
-                        alignment: Alignment.center,
+    // ==========================================
+    // 153-15-6-4-3-2-1단계:
+    // 로그인 화면 상태 표시줄 가독성 개선
+    //
+    // 크림색 배경에 어두운 상태 표시줄 아이콘 적용
+    // Android 시간, 배터리, 알림 아이콘 표시 보호
+    // iOS 상태 표시줄 밝기 설정
+    // 기존 로그인 및 FCM 기능 유지
+    // ==========================================
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: const SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.dark,
+        statusBarBrightness: Brightness.light,
+      ),
+      child: Scaffold(
+        backgroundColor: const Color(0xFFF8F4E9),
+        resizeToAvoidBottomInset: false,
+        body: _isLoading
+            ? const Center(child: CircularProgressIndicator())
+            : SafeArea(
+                top: true,
+                bottom: true,
+                child: Stack(
+                  children: [
+                    // 백그라운드 장식 이미지
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: Image.asset(
+                          'assets/images/login/login_background.png',
+                          fit: BoxFit.cover,
+                          alignment: Alignment.center,
+                        ),
                       ),
                     ),
-                  ),
 
-                  // 기존 로그인 화면
-                  SafeArea(
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        return SingleChildScrollView(
-                          keyboardDismissBehavior:
-                              ScrollViewKeyboardDismissBehavior.manual,
-                          padding: EdgeInsets.fromLTRB(
-                            24,
-                            24,
-                            24,
-                            24 + MediaQuery.of(context).viewInsets.bottom,
-                          ),
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              minHeight: constraints.maxHeight > 48
-                                  ? constraints.maxHeight - 48
-                                  : 0,
+                    // 기존 로그인 화면
+                    SafeArea(
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          return SingleChildScrollView(
+                            keyboardDismissBehavior:
+                                ScrollViewKeyboardDismissBehavior.manual,
+                            padding: EdgeInsets.fromLTRB(
+                              24,
+                              24,
+                              24,
+                              24 + MediaQuery.of(context).viewInsets.bottom,
                             ),
-                            child: Align(
-                              alignment: const Alignment(0, -0.35),
-                              child: Form(
-                                key: _formKey,
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Transform.scale(
-                                      scaleX: 1.25,
-                                      child: Image.asset(
-                                        'assets/images/characters/halmi_login_brand_fixed.png',
-                                        height: 260,
-                                        fit: BoxFit.contain,
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                minHeight: constraints.maxHeight > 48
+                                    ? constraints.maxHeight - 48
+                                    : 0,
+                              ),
+                              child: Align(
+                                alignment: const Alignment(0, -0.35),
+                                child: Form(
+                                  key: _formKey,
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Transform.scale(
+                                        scaleX: 1.25,
+                                        child: Image.asset(
+                                          'assets/images/characters/halmi_login_brand_fixed.png',
+                                          height: 260,
+                                          fit: BoxFit.contain,
+                                        ),
                                       ),
-                                    ),
 
-                                    // const SizedBox(height: 1),
+                                      // const SizedBox(height: 1),
 
-                                    // const Text(
-                                    //   '젊은할미 반찬가게',
-                                    //   style: TextStyle(
-                                    //     fontSize: 28,
-                                    //     fontWeight: FontWeight.w700,
-                                    //     color: Color(0xFF244C3A),
-                                    //   ),
-                                    // ),
-                                    const SizedBox(height: 2),
-                                    const Text(
-                                      '정성 가득한 집밥, 오늘도 맛있게 준비했어요.',
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w400,
-                                        color: Color(0xFF777777),
-                                      ),
-                                    ),
-
-                                    const SizedBox(height: 7),
-
-                                    TextFormField(
-                                      controller: _phoneController,
-                                      keyboardType: TextInputType.phone,
-                                      textInputAction: TextInputAction.next,
-
-                                      decoration: InputDecoration(
-                                        hintText: '휴대폰 번호를 입력하세요',
-
-                                        hintStyle: const TextStyle(
+                                      // const Text(
+                                      //   '젊은할미 반찬가게',
+                                      //   style: TextStyle(
+                                      //     fontSize: 28,
+                                      //     fontWeight: FontWeight.w700,
+                                      //     color: Color(0xFF244C3A),
+                                      //   ),
+                                      // ),
+                                      const SizedBox(height: 2),
+                                      const Text(
+                                        '정성 가득한 집밥, 오늘도 맛있게 준비했어요.',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
                                           fontSize: 14,
-                                          color: Color(0xFF999999),
-                                        ),
-
-                                        prefixIcon: const Icon(
-                                          Icons.phone_outlined,
-                                          color: Color(0xFF6B625B),
-                                          size: 21,
-                                        ),
-
-                                        filled: true,
-                                        fillColor: Colors.white,
-
-                                        contentPadding:
-                                            const EdgeInsets.symmetric(
-                                              vertical: 18,
-                                              horizontal: 16,
-                                            ),
-
-                                        enabledBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            14,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Color(0xFFE5DED3),
-                                            width: 1,
-                                          ),
-                                        ),
-
-                                        focusedBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            14,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Color(0xFF244C3A),
-                                            width: 1.5,
-                                          ),
-                                        ),
-
-                                        errorBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            14,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Colors.redAccent,
-                                          ),
-                                        ),
-
-                                        focusedErrorBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            14,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Colors.redAccent,
-                                            width: 1.5,
-                                          ),
+                                          fontWeight: FontWeight.w400,
+                                          color: Color(0xFF777777),
                                         ),
                                       ),
 
-                                      validator: (v) => v == null || v.isEmpty
-                                          ? '전화번호를 입력하세요.'
-                                          : null,
-                                    ),
-                                    TextFormField(
-                                      controller: _passwordController,
-                                      obscureText: !_isPasswordVisible,
-                                      textInputAction: TextInputAction.done,
-                                      onFieldSubmitted: (_) =>
-                                          _isLoading ? null : _handleLogin(),
+                                      const SizedBox(height: 7),
 
-                                      decoration: InputDecoration(
-                                        hintText: '비밀번호를 입력하세요',
-                                        hintStyle: const TextStyle(
-                                          fontSize: 14,
-                                          color: Color(0xFF999999),
-                                        ),
+                                      TextFormField(
+                                        controller: _phoneController,
+                                        keyboardType: TextInputType.phone,
+                                        textInputAction: TextInputAction.next,
 
-                                        prefixIcon: const Icon(
-                                          Icons.lock_outline,
-                                          color: Color(0xFF6B625B),
-                                          size: 21,
-                                        ),
+                                        decoration: InputDecoration(
+                                          hintText: '휴대폰 번호를 입력하세요',
 
-                                        suffixIcon: IconButton(
-                                          icon: Icon(
-                                            _isPasswordVisible
-                                                ? Icons.visibility_outlined
-                                                : Icons.visibility_off_outlined,
-                                            color: const Color(0xFF888888),
+                                          hintStyle: const TextStyle(
+                                            fontSize: 14,
+                                            color: Color(0xFF999999),
+                                          ),
+
+                                          prefixIcon: const Icon(
+                                            Icons.phone_outlined,
+                                            color: Color(0xFF6B625B),
                                             size: 21,
                                           ),
+
+                                          filled: true,
+                                          fillColor: Colors.white,
+
+                                          contentPadding:
+                                              const EdgeInsets.symmetric(
+                                                vertical: 18,
+                                                horizontal: 16,
+                                              ),
+
+                                          enabledBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: const BorderSide(
+                                              color: Color(0xFFE5DED3),
+                                              width: 1,
+                                            ),
+                                          ),
+
+                                          focusedBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: const BorderSide(
+                                              color: Color(0xFF244C3A),
+                                              width: 1.5,
+                                            ),
+                                          ),
+
+                                          errorBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: const BorderSide(
+                                              color: Colors.redAccent,
+                                            ),
+                                          ),
+
+                                          focusedErrorBorder:
+                                              OutlineInputBorder(
+                                                borderRadius:
+                                                    BorderRadius.circular(14),
+                                                borderSide: const BorderSide(
+                                                  color: Colors.redAccent,
+                                                  width: 1.5,
+                                                ),
+                                              ),
+                                        ),
+
+                                        validator: (v) => v == null || v.isEmpty
+                                            ? '전화번호를 입력하세요.'
+                                            : null,
+                                      ),
+                                      TextFormField(
+                                        controller: _passwordController,
+                                        obscureText: !_isPasswordVisible,
+                                        textInputAction: TextInputAction.done,
+                                        onFieldSubmitted: (_) =>
+                                            _isLoading ? null : _handleLogin(),
+
+                                        decoration: InputDecoration(
+                                          hintText: '비밀번호를 입력하세요',
+                                          hintStyle: const TextStyle(
+                                            fontSize: 14,
+                                            color: Color(0xFF999999),
+                                          ),
+
+                                          prefixIcon: const Icon(
+                                            Icons.lock_outline,
+                                            color: Color(0xFF6B625B),
+                                            size: 21,
+                                          ),
+
+                                          suffixIcon: IconButton(
+                                            icon: Icon(
+                                              _isPasswordVisible
+                                                  ? Icons.visibility_outlined
+                                                  : Icons
+                                                        .visibility_off_outlined,
+                                              color: const Color(0xFF888888),
+                                              size: 21,
+                                            ),
+                                            onPressed: () {
+                                              setState(() {
+                                                _isPasswordVisible =
+                                                    !_isPasswordVisible;
+                                              });
+                                            },
+                                          ),
+
+                                          filled: true,
+                                          fillColor: Colors.white,
+
+                                          contentPadding:
+                                              const EdgeInsets.symmetric(
+                                                vertical: 18,
+                                                horizontal: 16,
+                                              ),
+
+                                          enabledBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: const BorderSide(
+                                              color: Color(0xFFE5DED3),
+                                            ),
+                                          ),
+
+                                          focusedBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: const BorderSide(
+                                              color: Color(0xFF244C3A),
+                                              width: 1.5,
+                                            ),
+                                          ),
+
+                                          errorBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: const BorderSide(
+                                              color: Colors.redAccent,
+                                            ),
+                                          ),
+
+                                          focusedErrorBorder:
+                                              OutlineInputBorder(
+                                                borderRadius:
+                                                    BorderRadius.circular(14),
+                                                borderSide: const BorderSide(
+                                                  color: Colors.redAccent,
+                                                  width: 1.5,
+                                                ),
+                                              ),
+                                        ),
+
+                                        validator: (v) => v == null || v.isEmpty
+                                            ? '비밀번호를 입력하세요.'
+                                            : null,
+                                      ),
+                                      const SizedBox(height: 15),
+                                      SizedBox(
+                                        width: double.infinity,
+                                        height: 54,
+                                        child: ElevatedButton(
+                                          onPressed: _isLoading
+                                              ? null
+                                              : _handleLogin,
+                                          style: ElevatedButton.styleFrom(
+                                            backgroundColor: const Color(
+                                              0xFFF47B08,
+                                            ),
+                                            foregroundColor: Colors.white,
+                                            disabledBackgroundColor:
+                                                const Color(0xFFFFB875),
+                                            elevation: 0,
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(14),
+                                            ),
+                                          ),
+                                          child: const Text(
+                                            '로그인',
+                                            style: TextStyle(
+                                              fontSize: 17,
+                                              fontWeight: FontWeight.w700,
+                                              letterSpacing: 0.3,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 12),
+
+                                      SizedBox(
+                                        width: double.infinity,
+                                        height: 54,
+                                        child: OutlinedButton(
                                           onPressed: () {
-                                            setState(() {
-                                              _isPasswordVisible =
-                                                  !_isPasswordVisible;
-                                            });
+                                            Navigator.push(
+                                              context,
+                                              MaterialPageRoute(
+                                                builder: (context) =>
+                                                    const RegisterScreen(),
+                                              ),
+                                            );
                                           },
-                                        ),
-
-                                        filled: true,
-                                        fillColor: Colors.white,
-
-                                        contentPadding:
-                                            const EdgeInsets.symmetric(
-                                              vertical: 18,
-                                              horizontal: 16,
+                                          style: OutlinedButton.styleFrom(
+                                            backgroundColor: Colors.white,
+                                            foregroundColor: const Color(
+                                              0xFF56341E,
                                             ),
-
-                                        enabledBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            14,
+                                            side: const BorderSide(
+                                              color: Color(0xFF56341E),
+                                              width: 1.3,
+                                            ),
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(14),
+                                            ),
                                           ),
-                                          borderSide: const BorderSide(
-                                            color: Color(0xFFE5DED3),
-                                          ),
-                                        ),
-
-                                        focusedBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            14,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Color(0xFF244C3A),
-                                            width: 1.5,
-                                          ),
-                                        ),
-
-                                        errorBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            14,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Colors.redAccent,
-                                          ),
-                                        ),
-
-                                        focusedErrorBorder: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            14,
-                                          ),
-                                          borderSide: const BorderSide(
-                                            color: Colors.redAccent,
-                                            width: 1.5,
+                                          child: const Text(
+                                            '회원가입',
+                                            style: TextStyle(
+                                              fontSize: 17,
+                                              fontWeight: FontWeight.w600,
+                                            ),
                                           ),
                                         ),
                                       ),
+                                      const SizedBox(height: 5),
 
-                                      validator: (v) => v == null || v.isEmpty
-                                          ? '비밀번호를 입력하세요.'
-                                          : null,
-                                    ),
-                                    const SizedBox(height: 15),
-                                    SizedBox(
-                                      width: double.infinity,
-                                      height: 54,
-                                      child: ElevatedButton(
-                                        onPressed: _isLoading
-                                            ? null
-                                            : _handleLogin,
-                                        style: ElevatedButton.styleFrom(
-                                          backgroundColor: const Color(
-                                            0xFFF47B08,
-                                          ),
-                                          foregroundColor: Colors.white,
-                                          disabledBackgroundColor: const Color(
-                                            0xFFFFB875,
-                                          ),
-                                          elevation: 0,
-                                          shape: RoundedRectangleBorder(
-                                            borderRadius: BorderRadius.circular(
-                                              14,
-                                            ),
-                                          ),
-                                        ),
-                                        child: const Text(
-                                          '로그인',
-                                          style: TextStyle(
-                                            fontSize: 17,
-                                            fontWeight: FontWeight.w700,
-                                            letterSpacing: 0.3,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(height: 12),
-
-                                    SizedBox(
-                                      width: double.infinity,
-                                      height: 54,
-                                      child: OutlinedButton(
-                                        onPressed: () {
-                                          Navigator.push(
-                                            context,
-                                            MaterialPageRoute(
-                                              builder: (context) =>
-                                                  const RegisterScreen(),
-                                            ),
-                                          );
-                                        },
-                                        style: OutlinedButton.styleFrom(
-                                          backgroundColor: Colors.white,
-                                          foregroundColor: const Color(
-                                            0xFF56341E,
-                                          ),
-                                          side: const BorderSide(
-                                            color: Color(0xFF56341E),
-                                            width: 1.3,
-                                          ),
-                                          shape: RoundedRectangleBorder(
-                                            borderRadius: BorderRadius.circular(
-                                              14,
-                                            ),
-                                          ),
-                                        ),
-                                        child: const Text(
-                                          '회원가입',
-                                          style: TextStyle(
-                                            fontSize: 17,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(height: 5),
-
-                                    Center(
-                                      child: TextButton(
-                                        onPressed: () {
-                                          Navigator.push(
-                                            context,
-                                            MaterialPageRoute(
-                                              builder: (context) =>
-                                                  const ResetPasswordScreen(),
-                                            ),
-                                          );
-                                        },
-                                        style: TextButton.styleFrom(
-                                          foregroundColor: const Color(
-                                            0xFF77695F,
-                                          ),
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 12,
-                                            vertical: 8,
-                                          ),
-                                        ),
-                                        child: const Text.rich(
-                                          TextSpan(
-                                            children: [
-                                              TextSpan(
-                                                text: '비밀번호를 잊으셨나요?  ',
-                                                style: TextStyle(
-                                                  fontSize: 13,
-                                                  fontWeight: FontWeight.w400,
-                                                  color: Color(0xFF77695F),
-                                                ),
+                                      Center(
+                                        child: TextButton(
+                                          onPressed: () {
+                                            Navigator.push(
+                                              context,
+                                              MaterialPageRoute(
+                                                builder: (context) =>
+                                                    const ResetPasswordScreen(),
                                               ),
-                                              TextSpan(
-                                                text: '비밀번호 재설정',
-                                                style: TextStyle(
-                                                  fontSize: 13,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: Color(0xFF56341E),
-                                                  decoration:
-                                                      TextDecoration.underline,
+                                            );
+                                          },
+                                          style: TextButton.styleFrom(
+                                            foregroundColor: const Color(
+                                              0xFF77695F,
+                                            ),
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 8,
+                                            ),
+                                          ),
+                                          child: const Text.rich(
+                                            TextSpan(
+                                              children: [
+                                                TextSpan(
+                                                  text: '비밀번호를 잊으셨나요?  ',
+                                                  style: TextStyle(
+                                                    fontSize: 13,
+                                                    fontWeight: FontWeight.w400,
+                                                    color: Color(0xFF77695F),
+                                                  ),
                                                 ),
-                                              ),
-                                            ],
+                                                TextSpan(
+                                                  text: '비밀번호 재설정',
+                                                  style: TextStyle(
+                                                    fontSize: 13,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: Color(0xFF56341E),
+                                                    decoration: TextDecoration
+                                                        .underline,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
                                           ),
                                         ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        );
-                      },
+                          );
+                        },
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
+      ),
     );
   }
 }

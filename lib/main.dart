@@ -1,4 +1,8 @@
 import 'package:flutter/material.dart';
+// 153-15-5-6-5-10-4-6-5-3-3단계:
+// Android 전용 NavigatorObserver 연결
+import 'package:flutter/foundation.dart'
+    show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:provider/provider.dart';
 import 'package:firebase_core/firebase_core.dart';
 
@@ -9,6 +13,7 @@ import 'cart_provider.dart';
 import 'notification_service.dart';
 import 'widgets/admin_notification_host.dart';
 import 'widgets/admin_notification_back_guard.dart';
+import 'services/notification_navigation_observer.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -84,6 +89,13 @@ class _MyAppState extends State<MyApp> {
     return MaterialApp(
       title: '젊은할미반찬가게',
       theme: ThemeData(primarySwatch: Colors.orange, fontFamily: 'Pretendard'),
+      // 153-15-5-6-5-10-4-6-5-3-3단계:
+      // Android FCM 전용 최상단 화면 추적
+      // 웹 및 iOS 기존 Navigator 동작 유지
+      navigatorObservers: [
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+          NotificationNavigationObserver.instance,
+      ],
 
       // ==========================================
       // 153-15-5-6-3-7단계:

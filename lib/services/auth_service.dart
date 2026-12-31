@@ -1,11 +1,71 @@
 import 'dart:convert';
+import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/user_model.dart';
+import '../models/member_profile_model.dart';
 import 'api_config.dart';
+
+// ==========================================
+// 153-15-6-4-4-10-3-1단계:
+// 내 정보 조회 실패 유형
+// ==========================================
+
+enum MemberProfileErrorType {
+  authenticationRequired,
+  sessionChanged,
+  accessDenied,
+  serverError,
+  networkError,
+  timeout,
+  invalidResponse,
+  memberMismatch,
+}
+
+// ==========================================
+// 153-15-6-4-4-10-3-1단계:
+// 내 정보 조회 전용 예외
+// ==========================================
+
+class MemberProfileException implements Exception {
+  final MemberProfileErrorType type;
+
+  const MemberProfileException(this.type);
+
+  String get message {
+    switch (type) {
+      case MemberProfileErrorType.authenticationRequired:
+        return '로그인 정보를 확인해주세요.';
+
+      case MemberProfileErrorType.sessionChanged:
+        return '로그인 정보가 변경되었습니다. 다시 시도해주세요.';
+
+      case MemberProfileErrorType.accessDenied:
+        return '회원정보에 접근할 권한이 없습니다.';
+
+      case MemberProfileErrorType.serverError:
+        return '회원정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.';
+
+      case MemberProfileErrorType.networkError:
+        return '네트워크 연결을 확인한 후 다시 시도해주세요.';
+
+      case MemberProfileErrorType.timeout:
+        return '응답 시간이 초과되었습니다. 다시 시도해주세요.';
+
+      case MemberProfileErrorType.invalidResponse:
+        return '회원정보를 확인할 수 없습니다.';
+
+      case MemberProfileErrorType.memberMismatch:
+        return '회원정보가 일치하지 않습니다. 다시 로그인해주세요.';
+    }
+  }
+
+  @override
+  String toString() => message;
+}
 
 class AuthService {
   String get baseUrl => '${ApiConfig.baseUrl}/api/members';
@@ -13,6 +73,14 @@ class AuthService {
   // 5-7-4-1단계:
   // 인증정보 저장·갱신·삭제 공통 대기열
   static Future<void> _pendingAuthOperation = Future<void>.value();
+
+  // 153-15-5-6-5-10-4-6-5-6-10-5-9-6-5단계:
+  // 위젯 테스트 간 인증 작업 대기열 분리
+  // 실제 인증 작업이 진행 중일 때 호출하면 안 됨
+  @visibleForTesting
+  static void resetAuthOperationQueueForTesting() {
+    _pendingAuthOperation = Future<void>.value();
+  }
 
   // 인증정보 변경 작업 순차 실행
   static Future<T> _queueAuthOperation<T>(Future<T> Function() operation) {
@@ -148,6 +216,185 @@ class AuthService {
       debugPrint('⚠️ 주문 인증정보 확보 실패: ${error.runtimeType}');
 
       return null;
+    }
+  }
+
+  // ==========================================
+  // 153-15-6-4-4-10-3-2단계:
+  // 내 정보 조회 로그인 세션 일치 확인
+  //
+  // 공통 인증 대기열 내부에서 저장소 재조회
+  // 회원번호 및 JWT 변경 여부 확인
+  // 기존 인증정보 저장·삭제 없음
+  // ==========================================
+
+  Future<bool> _isMemberProfileSessionCurrent({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    // 조회 대상 회원번호 형식 확인
+    if (!RegExp(r'^[1-9][0-9]*$').hasMatch(expectedMemberId)) {
+      return false;
+    }
+
+    // 조회 대상 JWT 누락 및 회원번호 불일치 확인
+    if (expectedToken.trim().isEmpty ||
+        extractMemberIdFromJwt(expectedToken) != expectedMemberId) {
+      return false;
+    }
+
+    // 기존 인증정보 변경 작업과 충돌 방지
+    return await _queueAuthOperation<bool>(() async {
+      final prefs = await SharedPreferences.getInstance();
+
+      // 실제 저장된 최신 인증정보 재조회
+      await prefs.reload();
+
+      final currentMemberId = prefs.getString('member_id');
+      final currentToken = prefs.getString('jwt_token');
+
+      // 조회 시작 시점과 현재 로그인 세션 비교
+      return currentMemberId == expectedMemberId &&
+          currentToken == expectedToken;
+    });
+  }
+
+  // ==========================================
+  // 153-15-6-4-4-10-3-3단계:
+  // 내 정보 조회 API 연동
+  //
+  // 조회 시작 회원 및 JWT 고정
+  // 서버 요청 전후 로그인 세션 검증
+  // 서버 응답 회원번호 일치 확인
+  // 개인정보 로컬 저장 없음
+  // 기존 인증정보 변경 및 삭제 없음
+  // ==========================================
+
+  Future<MemberProfile> fetchMemberProfile({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    try {
+      // 1. 조회 대상 인증정보 형식 검증
+      if (!RegExp(r'^[1-9][0-9]*$').hasMatch(expectedMemberId) ||
+          expectedToken.trim().isEmpty ||
+          extractMemberIdFromJwt(expectedToken) != expectedMemberId) {
+        throw const MemberProfileException(
+          MemberProfileErrorType.authenticationRequired,
+        );
+      }
+
+      // 2. 서버 요청 전 로그인 세션 확인
+      final isSessionCurrentBeforeRequest =
+          await _isMemberProfileSessionCurrent(
+            expectedMemberId: expectedMemberId,
+            expectedToken: expectedToken,
+          );
+
+      if (!isSessionCurrentBeforeRequest) {
+        throw const MemberProfileException(
+          MemberProfileErrorType.sessionChanged,
+        );
+      }
+
+      // 3. 내 정보 조회 API 요청
+      // 서버 통신은 공통 인증 대기열 외부에서 진행
+      final response = await http
+          .get(
+            Uri.parse('$baseUrl/me'),
+            headers: {
+              'Authorization': 'Bearer $expectedToken',
+              'Accept': 'application/json',
+            },
+          )
+          .timeout(const Duration(seconds: 15));
+
+      // 개인정보 및 JWT는 로그에 출력하지 않음
+      debugPrint('내 정보 조회 HTTP 상태: ${response.statusCode}');
+
+      // 4. 서버 응답 도착 후 로그인 세션 재확인
+      final isSessionCurrentAfterRequest = await _isMemberProfileSessionCurrent(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
+
+      if (!isSessionCurrentAfterRequest) {
+        throw const MemberProfileException(
+          MemberProfileErrorType.sessionChanged,
+        );
+      }
+
+      // 5. HTTP 응답 상태 확인
+      if (response.statusCode == 401) {
+        throw const MemberProfileException(
+          MemberProfileErrorType.authenticationRequired,
+        );
+      }
+
+      if (response.statusCode == 403) {
+        throw const MemberProfileException(MemberProfileErrorType.accessDenied);
+      }
+
+      if (response.statusCode != 200) {
+        throw const MemberProfileException(MemberProfileErrorType.serverError);
+      }
+
+      // 6. 서버 JSON 응답 변환
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+
+      // JSON 객체 형식 확인
+      if (decoded is! Map<String, dynamic>) {
+        throw const MemberProfileException(
+          MemberProfileErrorType.invalidResponse,
+        );
+      }
+
+      // 회원정보 모델 내부 유효성 검증
+      final profile = MemberProfile.fromJson(decoded);
+
+      // 7. 서버 응답 회원번호와 조회 시작 회원번호 비교
+      if (profile.memberId.toString() != expectedMemberId) {
+        throw const MemberProfileException(
+          MemberProfileErrorType.memberMismatch,
+        );
+      }
+
+      // 8. 회원정보 반환 직전 최종 로그인 세션 확인
+      final isSessionCurrentBeforeReturn = await _isMemberProfileSessionCurrent(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
+
+      if (!isSessionCurrentBeforeReturn) {
+        throw const MemberProfileException(
+          MemberProfileErrorType.sessionChanged,
+        );
+      }
+
+      debugPrint('✅ 내 정보 조회 및 회원번호 일치 확인');
+
+      // SharedPreferences에 저장하지 않고 모델만 반환
+      return profile;
+    } on MemberProfileException {
+      rethrow;
+    } on TimeoutException {
+      debugPrint('⚠️ 내 정보 조회 응답 시간 초과');
+
+      throw const MemberProfileException(MemberProfileErrorType.timeout);
+    } on FormatException {
+      debugPrint('⚠️ 내 정보 조회 응답 형식 오류');
+
+      throw const MemberProfileException(
+        MemberProfileErrorType.invalidResponse,
+      );
+    } on http.ClientException {
+      debugPrint('⚠️ 내 정보 조회 네트워크 오류');
+
+      throw const MemberProfileException(MemberProfileErrorType.networkError);
+    } catch (error) {
+      debugPrint('⚠️ 내 정보 조회 실패: ${error.runtimeType}');
+
+      throw const MemberProfileException(MemberProfileErrorType.serverError);
     }
   }
 
