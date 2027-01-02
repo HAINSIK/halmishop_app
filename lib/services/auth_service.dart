@@ -7,6 +7,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/user_model.dart';
 import '../models/member_profile_model.dart';
+// 153-15-6-4-5-7-2-2단계:
+// 비밀번호 변경 및 권장 상태 관련 모델
+import '../models/password_change_model.dart';
+import '../models/password_status_model.dart';
+import '../models/password_exception.dart';
 import 'api_config.dart';
 
 // ==========================================
@@ -74,12 +79,51 @@ class AuthService {
   // 인증정보 저장·갱신·삭제 공통 대기열
   static Future<void> _pendingAuthOperation = Future<void>.value();
 
+  // ==========================================
+  // 153-15-6-4-5-7-2-3단계:
+  // 비밀번호 변경 중복 요청 보호
+  //
+  // AuthService 인스턴스 간 공통 적용
+  // 비밀번호 변경 요청 동시 실행 방지
+  // 기존 인증 작업 대기열과 독립
+  // ==========================================
+
+  static bool _passwordChangeInProgress = false;
+
+  // ==========================================
+  // 153-15-6-4-5-7-4-2단계:
+  // 비밀번호 변경 이후 재로그인 필요 세션 관리
+  //
+  // 변경 성공 또는 결과 확인 불가 시
+  // 기존 로그인 세션의 비밀번호 재요청 방지
+  //
+  // 회원번호 및 JWT 단위로 구분
+  // 다른 회원 및 새로운 로그인 세션 보호
+  // 메모리에서만 관리
+  // SharedPreferences 추가 저장 금지
+  // ==========================================
+
+  static String? _passwordReLoginMemberId;
+  static String? _passwordReLoginToken;
+
   // 153-15-5-6-5-10-4-6-5-6-10-5-9-6-5단계:
   // 위젯 테스트 간 인증 작업 대기열 분리
   // 실제 인증 작업이 진행 중일 때 호출하면 안 됨
   @visibleForTesting
   static void resetAuthOperationQueueForTesting() {
     _pendingAuthOperation = Future<void>.value();
+
+    // ==========================================
+    // 153-15-6-4-5-7-6-5-1단계:
+    // 비밀번호 관련 자동 테스트 상태 초기화
+    //
+    // 테스트 간 중복 요청 상태 분리
+    // 재로그인 필요 회원 및 JWT 상태 분리
+    // ==========================================
+
+    _passwordChangeInProgress = false;
+    _passwordReLoginMemberId = null;
+    _passwordReLoginToken = null;
   }
 
   // 인증정보 변경 작업 순차 실행
@@ -257,6 +301,711 @@ class AuthService {
       return currentMemberId == expectedMemberId &&
           currentToken == expectedToken;
     });
+  }
+
+  // ==========================================
+  // 153-15-6-4-5-7-4-2단계:
+  // 재로그인 필요 세션 등록
+  //
+  // 기존 로그인 세션에 대해서만 등록
+  // 새로운 로그인 세션 보호
+  // ==========================================
+
+  Future<void> _markPasswordReLoginRequired({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    await _queueAuthOperation<void>(() async {
+      final prefs = await SharedPreferences.getInstance();
+
+      // 최신 로그인 인증정보 확인
+      await prefs.reload();
+
+      final currentMemberId = prefs.getString('member_id');
+
+      final currentToken = prefs.getString('jwt_token');
+
+      // 다른 회원 및 새로운 JWT 보호
+      if (currentMemberId != expectedMemberId ||
+          currentToken != expectedToken) {
+        return;
+      }
+
+      // 재로그인이 필요한 기존 세션 등록
+      _passwordReLoginMemberId = expectedMemberId;
+      _passwordReLoginToken = expectedToken;
+    });
+  }
+
+  // ==========================================
+  // 153-15-6-4-5-7-4-5-1단계:
+  // 비밀번호 변경 후 세션 종료 대상 확인
+  //
+  // 재로그인 필요 상태 확인
+  // 현재 저장된 회원번호 및 JWT 확인
+  // 다른 회원 및 새로운 로그인 세션 보호
+  // 인증정보 변경 및 삭제 없음
+  // ==========================================
+
+  Future<bool> isPasswordReLoginSessionCurrent({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    // 1. 재로그인 필요 상태 확인
+    if (!requiresPasswordReLogin(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    )) {
+      return false;
+    }
+
+    // 2. 기존 로그인 세션 일치 확인
+    final isSessionCurrent = await _isMemberProfileSessionCurrent(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    );
+
+    if (!isSessionCurrent) {
+      return false;
+    }
+
+    // 3. 비동기 작업 이후 재로그인 필요 상태 재확인
+    return requiresPasswordReLogin(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    );
+  }
+
+  // ==========================================
+  // 153-15-6-4-5-7-4-2단계:
+  // 재로그인 필요 세션 일치 여부 확인
+  //
+  // 기존 세션만 차단
+  // 새로운 로그인 세션 차단 금지
+  // ==========================================
+
+  bool requiresPasswordReLogin({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) {
+    return _passwordReLoginMemberId == expectedMemberId &&
+        _passwordReLoginToken == expectedToken;
+  }
+
+  // ==========================================
+  // 153-15-6-4-5-7-4-2단계:
+  // 재로그인 필요 상태 정리
+  //
+  // 지정된 세션과 일치하는 경우에만 정리
+  // 다른 세션의 재로그인 필요 상태 보호
+  // ==========================================
+
+  void _clearPasswordReLoginRequirement({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) {
+    if (!requiresPasswordReLogin(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    )) {
+      return;
+    }
+
+    _passwordReLoginMemberId = null;
+    _passwordReLoginToken = null;
+  }
+
+  // ==========================================
+  // 153-15-6-4-5-7-4-3-3단계:
+  // 비밀번호 변경 결과 불명확 상태 보호
+  //
+  // 서버에서 비밀번호 변경이 완료되었을
+  // 가능성이 있으므로 기존 세션 재요청 차단
+  //
+  // 자동 재요청 금지
+  // 새로운 로그인 세션 보호
+  // ==========================================
+
+  Future<void> _protectPasswordChangeSession({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    try {
+      await _markPasswordReLoginRequired(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
+    } catch (error) {
+      // 저장소 조회 실패 시에도
+      // 요청 대상 세션에 대한 메모리 보호 적용
+      //
+      // 새로운 세션의 보호 상태는 덮어쓰지 않음
+
+      if (_passwordReLoginToken == null ||
+          requiresPasswordReLogin(
+            expectedMemberId: expectedMemberId,
+            expectedToken: expectedToken,
+          )) {
+        _passwordReLoginMemberId = expectedMemberId;
+        _passwordReLoginToken = expectedToken;
+      }
+
+      // 민감정보 출력 금지
+      debugPrint(
+        '비밀번호 변경 세션 보호 처리 오류: '
+        '${error.runtimeType}',
+      );
+    }
+  }
+
+  // ==========================================
+  // 153-15-6-4-5-7-2-4단계:
+  // 로그인 회원 비밀번호 변경 API
+  //
+  // POST /api/members/change-password
+  //
+  // 요청 시작 회원 및 JWT 고정
+  // 서버 요청 전후 로그인 세션 확인
+  // 비밀번호 변경 중복 요청 보호
+  // 기존 인증 대기열 중첩 호출 금지
+  // 비밀번호 및 JWT 로그 출력 금지
+  // 변경 요청 자동 재시도 금지
+  // ==========================================
+
+  Future<PasswordChangeResponse> changePassword({
+    required String expectedMemberId,
+    required String expectedToken,
+    required PasswordChangeRequest request,
+  }) async {
+    // 1. 요청 대상 인증정보 형식 검증
+    if (!RegExp(r'^[1-9][0-9]*$').hasMatch(expectedMemberId) ||
+        expectedToken.trim().isEmpty ||
+        extractMemberIdFromJwt(expectedToken) != expectedMemberId) {
+      throw const PasswordException(PasswordErrorType.authenticationRequired);
+    }
+
+    // 2. 필수 입력값 확인
+    //
+    // 기존 비밀번호에 신규 정책 적용 금지
+    // 실제 전송할 비밀번호 원문 변경 금지
+    if (request.currentPassword.trim().isEmpty ||
+        request.newPassword.trim().isEmpty ||
+        request.confirmPassword.trim().isEmpty) {
+      throw const PasswordException(PasswordErrorType.invalidRequest);
+    }
+
+    // ==========================================
+    // 153-15-6-4-5-7-4-3-1단계:
+    // 재로그인 필요 세션의 변경 요청 차단
+    // ==========================================
+
+    if (requiresPasswordReLogin(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    )) {
+      throw const PasswordException(PasswordErrorType.reLoginRequired);
+    }
+
+    // 3. 비밀번호 변경 중복 요청 차단
+    if (_passwordChangeInProgress) {
+      throw const PasswordException(PasswordErrorType.requestInProgress);
+    }
+
+    _passwordChangeInProgress = true;
+
+    // 서버 요청 시작 여부
+    // 요청 이후 통신 오류 발생 시
+    // 실제 비밀번호 변경 여부를 단정하지 않음
+    bool requestStarted = false;
+
+    try {
+      // 4. 서버 요청 전 로그인 세션 확인
+      final isSessionCurrentBeforeRequest =
+          await _isMemberProfileSessionCurrent(
+            expectedMemberId: expectedMemberId,
+            expectedToken: expectedToken,
+          );
+
+      if (!isSessionCurrentBeforeRequest) {
+        throw const PasswordException(PasswordErrorType.sessionChanged);
+      }
+
+      // 5. 서버 요청 정보 구성
+      final uri = Uri.parse('$baseUrl/change-password');
+
+      final requestBody = jsonEncode(request.toJson());
+
+      // 6. 비밀번호 변경 API 요청
+      //
+      // 공통 인증 대기열 외부에서 통신
+      // 기존 로그인 및 로그아웃 작업 보호
+      // 자동 재요청 금지
+      requestStarted = true;
+
+      final response = await http
+          .post(
+            uri,
+            headers: {
+              'Authorization': 'Bearer $expectedToken',
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+            },
+            body: requestBody,
+          )
+          .timeout(const Duration(seconds: 15));
+
+      // HTTP 상태만 출력
+      // 응답 본문 및 요청 정보 출력 금지
+      debugPrint(
+        '비밀번호 변경 HTTP 상태: '
+        '${response.statusCode}',
+      );
+
+      // 7. 서버 응답 도착 후 로그인 세션 확인
+      final isSessionCurrentAfterRequest = await _isMemberProfileSessionCurrent(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
+
+      if (!isSessionCurrentAfterRequest) {
+        throw const PasswordException(PasswordErrorType.sessionChanged);
+      }
+
+      // 8. HTTP 및 서버 응답 처리
+      final result = _parsePasswordChangeResponse(response);
+
+      // 9. 결과 반환 직전 로그인 세션 최종 확인
+      final isSessionCurrentBeforeReturn = await _isMemberProfileSessionCurrent(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
+
+      if (!isSessionCurrentBeforeReturn) {
+        throw const PasswordException(PasswordErrorType.sessionChanged);
+      }
+
+      // ==========================================
+      // 153-15-6-4-5-7-4-3-2단계:
+      // 비밀번호 변경 성공 후 재로그인 필요 등록
+      //
+      // 서버에서 기존 JWT 무효화 완료
+      // 기존 세션의 비밀번호 재요청 차단
+      // 다른 회원 및 새로운 JWT 보호
+      // ==========================================
+
+      if (result.isSuccess) {
+        await _markPasswordReLoginRequired(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        );
+
+        // 재로그인 필요 상태 등록 이후
+        // 로그인 세션 변경 여부 재확인
+        final isSessionCurrentAfterMark = await _isMemberProfileSessionCurrent(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        );
+
+        if (!isSessionCurrentAfterMark) {
+          throw const PasswordException(PasswordErrorType.sessionChanged);
+        }
+      }
+
+      // 10. 검증된 서버 응답 반환
+      return result;
+    } on PasswordException catch (error) {
+      // ==========================================
+      // 153-15-6-4-5-7-4-4-1단계:
+      // 인증 만료 및 변경 결과 불명확 상태 보호
+      // ==========================================
+
+      if (requestStarted &&
+          (error.type == PasswordErrorType.authenticationRequired ||
+              error.type == PasswordErrorType.changeResultUnknown ||
+              error.type == PasswordErrorType.serviceUnavailable ||
+              error.type == PasswordErrorType.conflict)) {
+        await _protectPasswordChangeSession(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        );
+      }
+
+      rethrow;
+    } on TimeoutException {
+      // 서버에서 변경이 완료되었을 가능성 보호
+      if (requestStarted) {
+        await _protectPasswordChangeSession(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        );
+      }
+
+      throw PasswordException(
+        requestStarted
+            ? PasswordErrorType.changeResultUnknown
+            : PasswordErrorType.timeout,
+      );
+    } on http.ClientException {
+      // 요청 전송 이후 통신 단절 보호
+      if (requestStarted) {
+        await _protectPasswordChangeSession(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        );
+      }
+
+      throw PasswordException(
+        requestStarted
+            ? PasswordErrorType.changeResultUnknown
+            : PasswordErrorType.networkError,
+      );
+    } on FormatException {
+      // 서버 응답 해석 실패 시
+      // 실제 비밀번호 변경 여부 단정 금지
+      if (requestStarted) {
+        await _protectPasswordChangeSession(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        );
+      }
+
+      throw PasswordException(
+        requestStarted
+            ? PasswordErrorType.changeResultUnknown
+            : PasswordErrorType.invalidResponse,
+      );
+    } catch (error) {
+      // 예상하지 못한 오류 발생 시
+      // 기존 로그인 세션 재요청 보호
+      if (requestStarted) {
+        await _protectPasswordChangeSession(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        );
+      }
+
+      // 예외 종류만 기록
+      // 비밀번호 및 JWT 정보 출력 금지
+      debugPrint(
+        '비밀번호 변경 처리 오류: '
+        '${error.runtimeType}',
+      );
+
+      throw PasswordException(
+        requestStarted
+            ? PasswordErrorType.changeResultUnknown
+            : PasswordErrorType.serverError,
+      );
+    } finally {
+      // 재로그인 필요 상태 등록 완료 이후
+      // 비밀번호 변경 진행 중 상태 해제
+      _passwordChangeInProgress = false;
+    }
+  }
+
+  // ==========================================
+  // 153-15-6-4-5-7-2-5단계:
+  // 비밀번호 변경 HTTP 및 서버 응답 처리
+  //
+  // HTTP 상태와 서버 응답 code 동시 검증
+  // 인증 오류 및 서버 충돌 별도 처리
+  // 일반 문자열 응답 보호
+  // 미확인 응답 성공 처리 금지
+  // ==========================================
+
+  PasswordChangeResponse _parsePasswordChangeResponse(http.Response response) {
+    final statusCode = response.statusCode;
+
+    // 1. 인증정보 만료 및 기존 JWT 무효화
+    if (statusCode == 401) {
+      throw const PasswordException(PasswordErrorType.authenticationRequired);
+    }
+
+    // 2. 접근 권한 없음
+    if (statusCode == 403) {
+      throw const PasswordException(PasswordErrorType.accessDenied);
+    }
+
+    // 3. 요청 횟수 제한
+    // 향후 서버 요청 제한 기능 연동 대비
+    if (statusCode == 429) {
+      throw const PasswordException(PasswordErrorType.tooManyRequests);
+    }
+
+    // 4. 회원정보 처리 충돌
+    // 서버 일반 문자열 응답 처리
+    if (statusCode == 409) {
+      throw const PasswordException(PasswordErrorType.conflict);
+    }
+
+    // 5. 서버 잠금 충돌 및 처리 지연
+    if (statusCode == 503) {
+      throw const PasswordException(PasswordErrorType.serviceUnavailable);
+    }
+
+    // 6. 서버 내부 오류
+    // 실제 변경 완료 여부를 단정하지 않음
+    if (statusCode >= 500) {
+      throw const PasswordException(PasswordErrorType.changeResultUnknown);
+    }
+
+    // 7. 지원하지 않는 HTTP 응답 보호
+    if (statusCode != 200 && statusCode != 400) {
+      throw const PasswordException(PasswordErrorType.changeResultUnknown);
+    }
+
+    // 8. 서버 JSON 응답 변환
+    dynamic decoded;
+
+    try {
+      decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    } on FormatException {
+      throw PasswordException(
+        statusCode == 400
+            ? PasswordErrorType.invalidRequest
+            : PasswordErrorType.changeResultUnknown,
+      );
+    }
+
+    // 9. JSON 객체 형식 검증
+    if (decoded is! Map<String, dynamic>) {
+      throw PasswordException(
+        statusCode == 400
+            ? PasswordErrorType.invalidRequest
+            : PasswordErrorType.changeResultUnknown,
+      );
+    }
+
+    // 10. 비밀번호 변경 응답 Model 변환
+    final PasswordChangeResponse result;
+
+    try {
+      result = PasswordChangeResponse.fromJson(decoded);
+    } on FormatException {
+      throw PasswordException(
+        statusCode == 400
+            ? PasswordErrorType.invalidRequest
+            : PasswordErrorType.changeResultUnknown,
+      );
+    }
+
+    // 11. HTTP 200 및 SUCCESS 동시 검증
+    if (statusCode == 200) {
+      if (result.isSuccess) {
+        return result;
+      }
+
+      throw const PasswordException(PasswordErrorType.changeResultUnknown);
+    }
+
+    // 12. HTTP 400 서버 업무 오류 처리
+    switch (result.code) {
+      case PasswordChangeResultCode.invalidPasswordPolicy:
+      case PasswordChangeResultCode.currentPasswordIncorrect:
+      case PasswordChangeResultCode.samePassword:
+        return result;
+
+      case PasswordChangeResultCode.success:
+        // HTTP 상태와 성공 코드 불일치
+        throw const PasswordException(PasswordErrorType.changeResultUnknown);
+
+      case PasswordChangeResultCode.authenticationRequired:
+      case PasswordChangeResultCode.unknown:
+        throw const PasswordException(PasswordErrorType.invalidResponse);
+    }
+  }
+
+  // ==========================================
+  // 153-15-6-4-5-7-3-1단계:
+  // 비밀번호 변경 권장 상태 조회 API
+  //
+  // GET /api/members/password-status
+  //
+  // 관리자 및 일반 고객 공통 사용
+  // 서버에서 계산한 권장 상태 그대로 사용
+  // 권장기간 Flutter 내부 고정 금지
+  // 조회 시작 회원 및 JWT 고정
+  // 기존 인증정보 변경 및 삭제 없음
+  // 개인정보 로컬 저장 금지
+  // ==========================================
+
+  Future<PasswordStatus> fetchPasswordStatus({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    try {
+      // ==========================================
+      // 153-15-6-4-5-7-4-4-2단계:
+      // 재로그인 필요 세션의 권장 상태 조회 차단
+      // ==========================================
+
+      if (requiresPasswordReLogin(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      )) {
+        throw const PasswordException(PasswordErrorType.reLoginRequired);
+      }
+      // 1. 조회 대상 인증정보 형식 검증
+      if (!RegExp(r'^[1-9][0-9]*$').hasMatch(expectedMemberId) ||
+          expectedToken.trim().isEmpty ||
+          extractMemberIdFromJwt(expectedToken) != expectedMemberId) {
+        throw const PasswordException(PasswordErrorType.authenticationRequired);
+      }
+
+      // ==========================================
+      // 153-15-6-4-5-7-3-3단계:
+      // 서버 요청 전 로그인 세션 확인
+      // ==========================================
+
+      final isSessionCurrentBeforeRequest =
+          await _isMemberProfileSessionCurrent(
+            expectedMemberId: expectedMemberId,
+            expectedToken: expectedToken,
+          );
+
+      if (!isSessionCurrentBeforeRequest) {
+        throw const PasswordException(PasswordErrorType.sessionChanged);
+      }
+
+      // 2. 비밀번호 변경 권장 상태 조회
+      //
+      // 기존 인증 대기열 외부에서 서버 통신
+      // 기존 로그인 및 로그아웃 작업 보호
+
+      final response = await http
+          .get(
+            Uri.parse('$baseUrl/password-status'),
+            headers: {
+              'Authorization': 'Bearer $expectedToken',
+              'Accept': 'application/json',
+            },
+          )
+          .timeout(const Duration(seconds: 15));
+
+      // HTTP 상태만 로그에 출력
+      // JWT 및 서버 응답 본문 출력 금지
+
+      debugPrint(
+        '비밀번호 변경 권장 상태 조회 HTTP 상태: '
+        '${response.statusCode}',
+      );
+
+      // 3. 서버 응답 도착 후 로그인 세션 재확인
+
+      final isSessionCurrentAfterRequest = await _isMemberProfileSessionCurrent(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
+
+      if (!isSessionCurrentAfterRequest) {
+        throw const PasswordException(PasswordErrorType.sessionChanged);
+      }
+
+      // ==========================================
+      // 153-15-6-4-5-7-3-2단계:
+      // HTTP 응답 및 서버 오류 처리
+      // ==========================================
+
+      switch (response.statusCode) {
+        case 200:
+          break;
+
+        case 400:
+          throw const PasswordException(PasswordErrorType.invalidRequest);
+
+        case 401:
+          // ==========================================
+          // 153-15-6-4-5-7-4-4-3단계:
+          // 권장 상태 조회 중 기존 JWT 인증 만료 보호
+          // ==========================================
+
+          await _protectPasswordChangeSession(
+            expectedMemberId: expectedMemberId,
+            expectedToken: expectedToken,
+          );
+
+          throw const PasswordException(
+            PasswordErrorType.authenticationRequired,
+          );
+
+        case 403:
+          throw const PasswordException(PasswordErrorType.accessDenied);
+
+        case 409:
+          throw const PasswordException(PasswordErrorType.conflict);
+
+        case 429:
+          throw const PasswordException(PasswordErrorType.tooManyRequests);
+
+        case 503:
+          throw const PasswordException(PasswordErrorType.serviceUnavailable);
+
+        default:
+          throw const PasswordException(PasswordErrorType.serverError);
+      }
+
+      // 4. 서버 JSON 응답 변환
+
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+
+      // JSON 객체 형식 검증
+
+      if (decoded is! Map<String, dynamic>) {
+        throw const PasswordException(PasswordErrorType.invalidResponse);
+      }
+
+      // 5. 비밀번호 변경 권장 상태 Model 변환
+      //
+      // Model 내부에서 필수 응답값 및
+      // 날짜와 자료형 유효성 검증
+
+      final passwordStatus = PasswordStatus.fromJson(decoded);
+
+      // 6. 알 수 없는 서버 상태 보호
+      //
+      // 미확인 상태를 정상 상태로 처리하지 않음
+
+      if (!passwordStatus.isKnownStatus) {
+        throw const PasswordException(PasswordErrorType.invalidResponse);
+      }
+
+      // 7. 결과 반환 직전 로그인 세션 최종 확인
+
+      final isSessionCurrentBeforeReturn = await _isMemberProfileSessionCurrent(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
+
+      if (!isSessionCurrentBeforeReturn) {
+        throw const PasswordException(PasswordErrorType.sessionChanged);
+      }
+
+      // 8. 검증된 서버 응답 반환
+      //
+      // SharedPreferences 저장 금지
+      // 권장 상태 및 남은 일수 재계산 금지
+      // 기존 인증정보 변경 및 삭제 없음
+
+      return passwordStatus;
+    } on PasswordException {
+      rethrow;
+    } on TimeoutException {
+      throw const PasswordException(PasswordErrorType.timeout);
+    } on http.ClientException {
+      throw const PasswordException(PasswordErrorType.networkError);
+    } on FormatException {
+      throw const PasswordException(PasswordErrorType.invalidResponse);
+    } catch (error) {
+      // 예외 종류만 로그에 기록
+      // 개인정보 및 JWT 정보 출력 금지
+
+      debugPrint(
+        '비밀번호 변경 권장 상태 조회 오류: '
+        '${error.runtimeType}',
+      );
+
+      throw const PasswordException(PasswordErrorType.serverError);
+    }
   }
 
   // ==========================================
@@ -780,6 +1529,16 @@ class AuthService {
 
       final prefs = await SharedPreferences.getInstance();
 
+      // ==========================================
+      // 153-15-6-4-5-7-4-5-2단계:
+      // 인증정보 삭제 직전 최신 저장소 재조회
+      //
+      // 기존 회원 및 JWT 일치 확인 강화
+      // 새로운 로그인 세션 삭제 방지
+      // ==========================================
+
+      await prefs.reload();
+
       final currentMemberId = prefs.getString('member_id');
       final currentToken = prefs.getString('jwt_token');
 
@@ -792,6 +1551,20 @@ class AuthService {
 
       // 공통 대기열 내부에서 인증정보 제거
       await _clearAuthInfo();
+
+      // ==========================================
+      // 153-15-6-4-5-7-4-5-3단계:
+      // 인증정보 삭제 성공 후 재로그인 상태 정리
+      //
+      // 삭제 대상 회원 및 JWT와 일치할 때만 정리
+      // 다른 로그인 세션의 보호 상태 유지
+      // 인증정보 삭제 실패 시 보호 상태 유지
+      // ==========================================
+
+      _clearPasswordReLoginRequirement(
+        expectedMemberId: expectedMemberId,
+        expectedToken: expectedToken,
+      );
 
       debugPrint('✅ 로그아웃 대상 회원 인증정보 제거 완료');
 
@@ -849,10 +1622,28 @@ class AuthService {
         return false;
       }
 
-      return prefs.getString('jwt_token') == null &&
+      // ==========================================
+      // 153-15-6-4-5-7-4-5-4단계:
+      // 로그아웃 복구 결과 확인 및
+      // 재로그인 필요 상태 정리
+      // ==========================================
+
+      final isAuthInfoCleared =
+          prefs.getString('jwt_token') == null &&
           prefs.getString('member_id') == null &&
           prefs.getString('member_role') == null &&
           prefs.getString('member_name') == null;
+
+      // 인증정보 복구가 완전히 성공한 경우에만
+      // 해당 세션의 재로그인 필요 상태 제거
+      if (isAuthInfoCleared) {
+        _clearPasswordReLoginRequirement(
+          expectedMemberId: expectedMemberId,
+          expectedToken: expectedToken,
+        );
+      }
+
+      return isAuthInfoCleared;
     });
   }
 

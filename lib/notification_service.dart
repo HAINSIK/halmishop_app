@@ -244,6 +244,27 @@ class NotificationService {
     }
   }
 
+  // ==========================================
+  // 153-15-6-4-5-7-6-10-1단계:
+  // FCM 공통 등록 조건 자동 테스트 접근
+  //
+  // 실제 Firebase 호출 없음
+  // 실제 서버 요청 없음
+  // FCM 세션 상태 변경 없음
+  // ==========================================
+
+  @visibleForTesting
+  static bool isFcmRegistrationAllowedForTesting({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) {
+    return _isFcmRegistrationAllowed(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+      expectedSessionVersion: _fcmSessionVersion,
+    );
+  }
+
   // 5-7-4-7-3-6-2-3-2-2단계:
   // 로그아웃 차단 상태 및 FCM 세션 버전 확인
   static bool _isFcmRegistrationAllowed({
@@ -251,6 +272,24 @@ class NotificationService {
     required String expectedToken,
     required int expectedSessionVersion,
   }) {
+    // ==========================================
+    // 153-15-6-4-5-7-5-6-1단계:
+    // 비밀번호 변경 이후 FCM 재등록 차단
+    //
+    // 비밀번호 변경 성공
+    // JWT 인증 만료
+    // 비밀번호 변경 결과 확인 불가
+    //
+    // 재로그인이 필요한 기존 세션만 차단
+    // 다른 회원 및 새로운 JWT 보호
+    // ==========================================
+
+    if (AuthService().requiresPasswordReLogin(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    )) {
+      return false;
+    }
     // 5-7-4-7-3-6-2-3-5-5-4-1단계:
     // 로그아웃 진행 및 인증정보 복구 대기 중 FCM 등록 차단
     if (_isFcmLogoutInProgress || _isFcmLogoutRecoveryPending) {

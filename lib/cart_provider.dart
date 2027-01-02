@@ -582,6 +582,32 @@ class CartProvider with ChangeNotifier {
   }
 
   // ==========================================
+  // 153-15-6-4-5-7-5-3-1단계:
+  // 재로그인 필요 세션의 알림 복구 차단
+  //
+  // 비밀번호 변경 성공
+  // JWT 인증 만료
+  // 비밀번호 변경 결과 확인 불가
+  //
+  // 위 상황에서 기존 FCM 및 관리자 알림
+  // 세션을 다시 활성화하지 않도록 보호
+  // ==========================================
+
+  bool _isPasswordSessionRecoveryBlocked({
+    required String? expectedMemberId,
+    required String? expectedToken,
+  }) {
+    if (expectedMemberId == null || expectedToken == null) {
+      return false;
+    }
+
+    return AuthService().requiresPasswordReLogin(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    );
+  }
+
+  // ==========================================
   // 153-15-4-1-5-4-1단계:
   // 로그아웃 실패 후 웹 관리자 알림 복구
   //
@@ -594,6 +620,20 @@ class CartProvider with ChangeNotifier {
     required String? expectedToken,
     required int sessionVersion,
   }) async {
+    // ==========================================
+    // 153-15-6-4-5-7-5-3-2단계:
+    // 재로그인 필요 세션의 Polling 복구 차단
+    // ==========================================
+
+    if (_isPasswordSessionRecoveryBlocked(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    )) {
+      debugPrint('ℹ️ 재로그인 필요 세션: 관리자 알림 복구 차단');
+
+      return;
+    }
+
     // 기존 장바구니 세션 및 복구 대기 상태 확인
     if (_cartSessionVersion != sessionVersion ||
         _pendingLogoutRecoveryMemberId != null ||
@@ -635,14 +675,172 @@ class CartProvider with ChangeNotifier {
     }
   }
 
+  // ==========================================
+  // 153-15-6-4-5-7-5-5-1단계:
+  // 비밀번호 변경 및 인증 만료 전용 로그아웃
+  //
+  // 재로그인 필요 세션만 종료 허용
+  // 다른 회원 및 새로운 JWT 보호
+  // 기존 회원별 장바구니 저장 기능 재사용
+  // 기존 FCM 로그아웃 기능 재사용
+  // 인증정보 일부 삭제 실패 복구 지원
+  // ==========================================
+
+  Future<bool> logoutForPasswordReLogin({
+    required String expectedMemberId,
+    required String expectedToken,
+  }) async {
+    final authService = AuthService();
+
+    // 1. 중복 로그아웃 방지
+    if (_isLoggingOut) {
+      return false;
+    }
+
+    // 2. 재로그인 필요 세션 확인
+    if (!authService.requiresPasswordReLogin(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+    )) {
+      return false;
+    }
+
+    // 3. 인증정보 일부 삭제 실패 복구 대상 확인
+    final isMatchingPendingRecovery =
+        _pendingLogoutRecoveryMemberId == expectedMemberId &&
+        _pendingLogoutRecoveryToken == expectedToken &&
+        _pendingLogoutRecoverySessionVersion == _cartSessionVersion;
+
+    // 4. 정상 로그아웃 대상 세션 확인
+    //
+    // 일부 인증정보 삭제 실패 복구인 경우에는
+    // 기존 JWT가 이미 삭제되었을 수 있으므로
+    // 기존 복구 기능에서 최종 검증
+
+    if (!isMatchingPendingRecovery) {
+      final isSessionCurrent = await authService
+          .isPasswordReLoginSessionCurrent(
+            expectedMemberId: expectedMemberId,
+            expectedToken: expectedToken,
+          );
+
+      if (!isSessionCurrent) {
+        return false;
+      }
+    }
+
+    // 5. 기존 장바구니 저장 및 로그아웃 기능 재사용
+    return await logoutWithCartSaved(
+      expectedMemberId: expectedMemberId,
+      expectedToken: expectedToken,
+
+      beforeLogout: (memberId, jwtToken) async {
+        // 6. 로그아웃 대상 세션 재확인
+        if (memberId != expectedMemberId || jwtToken != expectedToken) {
+          throw StateError('비밀번호 변경 로그아웃 대상 세션 불일치');
+        }
+
+        // 7. 기존 FCM 연결 해제 및 기기 토큰 삭제
+        //
+        // 서버에서 JWT가 이미 무효화되었을 수 있음
+        // FCM 서버 연결 해제 실패 결과만으로
+        // 기존 인증정보 삭제를 중단하지 않음
+
+        final fcmReleased = await NotificationService.unregisterAndDeleteToken(
+          expectedMemberId: memberId,
+          expectedToken: jwtToken,
+        );
+
+        if (!fcmReleased) {
+          debugPrint(
+            'ℹ️ 재로그인 처리 중 FCM 연결 해제 '
+            '또는 기기 토큰 삭제 미완료',
+          );
+        }
+      },
+    );
+  }
+
   // 5-7-4-5단계:
   // 회원별 장바구니 저장 및 로그아웃 인증정보 보호
   Future<bool> logoutWithCartSaved({
     required Future<void> Function(String memberId, String jwtToken)
     beforeLogout,
+
+    // ==========================================
+    // 153-15-6-4-5-7-5-1-1단계:
+    // 비밀번호 변경 후 로그아웃 대상 세션 지정
+    //
+    // 일반 로그아웃은 기존 방식 유지
+    // 비밀번호 변경 후 로그아웃은
+    // 요청 시작 회원 및 JWT를 명시적으로 지정
+    // ==========================================
+    String? expectedMemberId,
+    String? expectedToken,
   }) async {
     // 중복 로그아웃 방지
     if (_isLoggingOut) return false;
+
+    // 지정된 로그아웃 대상 인증정보 검증
+    // 회원번호와 JWT는 반드시 함께 전달
+
+    if ((expectedMemberId == null) != (expectedToken == null)) {
+      return false;
+    }
+
+    if (expectedMemberId != null && expectedToken != null) {
+      if (!RegExp(r'^[1-9][0-9]*$').hasMatch(expectedMemberId) ||
+          expectedToken.trim().isEmpty ||
+          AuthService.extractMemberIdFromJwt(expectedToken) !=
+              expectedMemberId) {
+        return false;
+      }
+    }
+
+    // ==========================================
+    // 153-15-6-4-5-7-5-1-3단계:
+    // 로그아웃 잠금 활성화 전 지정 세션 확인
+    //
+    // 다른 회원 및 새로운 JWT의
+    // FCM·관리자 알림 세션 보호
+    // ==========================================
+
+    if (expectedMemberId != null && expectedToken != null) {
+      // ==========================================
+      // 153-15-6-4-5-7-5-2-2단계:
+      // 인증정보 일부 삭제 실패 복구 보호
+      //
+      // JWT가 이미 삭제된 경우에도
+      // 동일 세션의 기존 복구 기능 사용 허용
+      // ==========================================
+
+      final isMatchingPendingRecovery =
+          _pendingLogoutRecoveryMemberId == expectedMemberId &&
+          _pendingLogoutRecoveryToken == expectedToken &&
+          _pendingLogoutRecoverySessionVersion == _cartSessionVersion;
+
+      if (!isMatchingPendingRecovery) {
+        final currentMemberId = await AuthService.captureOrderMemberId();
+
+        if (currentMemberId != expectedMemberId) {
+          return false;
+        }
+
+        final currentToken = await AuthService.captureOrderToken(
+          expectedMemberId: expectedMemberId,
+        );
+
+        if (currentToken != expectedToken) {
+          return false;
+        }
+      }
+    }
+
+    // 비동기 세션 확인 도중 다른 로그아웃이
+    // 시작되었는지 다시 확인
+    if (_isLoggingOut) {
+      return false;
+    }
 
     // 5-7-4-7-3-6-2-3-5-3-2단계:
     // 로그아웃 시작 시 FCM 등록 잠금 활성화
@@ -661,6 +859,24 @@ class CartProvider with ChangeNotifier {
     // 인증정보 삭제 작업 시작 여부
     bool hasAuthLogoutStarted = false;
 
+    // ==========================================
+    // 153-15-6-4-5-7-5-4-1단계:
+    // 로그아웃 실패 후 알림 복구 가능 여부
+    //
+    // 지정된 로그아웃 대상 또는
+    // 실제 확보한 로그아웃 세션 기준으로 확인
+    //
+    // 일반 로그아웃 복구 기능 유지
+    // 재로그인 필요 세션 복구 차단
+    // ==========================================
+
+    bool isNotificationRecoveryBlocked() {
+      return _isPasswordSessionRecoveryBlocked(
+        expectedMemberId: expectedMemberId ?? fcmRecoveryMemberId,
+        expectedToken: expectedToken ?? fcmRecoveryToken,
+      );
+    }
+
     _isLoggingOut = true;
 
     try {
@@ -675,6 +891,24 @@ class CartProvider with ChangeNotifier {
       // 인증정보 일부 삭제 실패 후 복구 재시도
       if (_pendingLogoutRecoveryMemberId != null &&
           _pendingLogoutRecoverySessionVersion == sessionVersion) {
+        // ==========================================
+        // 153-15-6-4-5-7-5-2-1단계:
+        // 지정된 로그아웃 복구 대상 세션 보호
+        //
+        // 다른 회원 또는 다른 JWT의
+        // 인증정보 삭제 복구 실행 금지
+        // 일반 로그아웃 복구 기능 유지
+        // ==========================================
+
+        if (expectedMemberId != null && expectedToken != null) {
+          if (_pendingLogoutRecoveryMemberId != expectedMemberId ||
+              _pendingLogoutRecoveryToken != expectedToken) {
+            debugPrint('⚠️ 지정된 로그아웃 복구 세션 불일치');
+
+            return false;
+          }
+        }
+
         return await _retryPendingLogoutRecovery(
           sessionVersion: sessionVersion,
         );
@@ -694,6 +928,23 @@ class CartProvider with ChangeNotifier {
 
       if (logoutToken == null || _cartSessionVersion != sessionVersion) {
         return false;
+      }
+
+      // ==========================================
+      // 153-15-6-4-5-7-5-1-2단계:
+      // 지정된 로그아웃 대상 세션 일치 확인
+      //
+      // 비밀번호 변경 요청 이후
+      // 다른 회원 또는 새로운 JWT가 생성된 경우
+      // 기존 요청으로 새로운 세션을 종료하지 않음
+      // ==========================================
+
+      if (expectedMemberId != null && expectedToken != null) {
+        if (memberId != expectedMemberId || logoutToken != expectedToken) {
+          debugPrint('⚠️ 지정된 로그아웃 대상 세션 불일치');
+
+          return false;
+        }
       }
 
       // 5-7-4-7-3-6-2-3-5-5-6-4-2단계:
@@ -841,14 +1092,22 @@ class CartProvider with ChangeNotifier {
         // 5-7-4-7-3-6-2-4-3-3단계:
         // 인증정보 확보 전 로그아웃이 중단된 경우에도
         // 기존 활성 FCM 세션을 이용한 복구 허용
+        // ==========================================
+        // 153-15-6-4-5-7-5-4-2단계:
+        // 재로그인 필요 세션의 FCM 복구 차단
+        // ==========================================
+
         if (!hasAuthLogoutStarted &&
+            !isNotificationRecoveryBlocked() &&
             _cartSessionVersion == sessionVersion &&
             _pendingLogoutRecoveryMemberId == null &&
             !NotificationService.isFcmLogoutRecoveryPending) {
           await NotificationService.restoreFcmAfterFailedLogout(
             expectedMemberId: fcmRecoveryMemberId,
             expectedToken: fcmRecoveryToken,
-            isCartSessionCurrent: () => _cartSessionVersion == sessionVersion,
+            isCartSessionCurrent: () =>
+                _cartSessionVersion == sessionVersion &&
+                !isNotificationRecoveryBlocked(),
           );
         }
       } catch (error) {
@@ -865,7 +1124,13 @@ class CartProvider with ChangeNotifier {
           // 153-15-4-1-5-4-4단계:
           // 인증정보 삭제 시작 전 로그아웃 실패 시
           // 기존 관리자 알림 Polling 복구
+          // ==========================================
+          // 153-15-6-4-5-7-5-4-3단계:
+          // 재로그인 필요 세션의 관리자 알림 복구 차단
+          // ==========================================
+
           if (!hasAuthLogoutStarted &&
+              !isNotificationRecoveryBlocked() &&
               _cartSessionVersion == sessionVersion &&
               _pendingLogoutRecoveryMemberId == null &&
               !NotificationService.isFcmLogoutRecoveryPending) {
